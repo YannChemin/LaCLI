@@ -33,6 +33,7 @@ export const PROVIDERS = {
     baseURL: 'https://api.anthropic.com/v1',
     apiKeyEnv: ['ANTHROPIC_API_KEY'],
     models: [
+      { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
       { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
       { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
     ],
