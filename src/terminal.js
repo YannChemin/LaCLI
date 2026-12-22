@@ -26,6 +26,8 @@ export class Terminal {
     this._keyHandler = (data) => this._dispatch(data);
     this.stdin.on('data', this._keyHandler);
     process.on('SIGWINCH', this._resizeHandler);
+    // Mouse wheel reporting (SGR extended mode): lets the transcript scroll.
+    this.write(`${ESC}[?1006h${ESC}[?1000h`);
   }
 
   exit() {
@@ -35,6 +37,7 @@ export class Terminal {
     try { this.stdin.setRawMode(false); } catch { /* ignore */ }
     this.stdin.pause();
     process.off('SIGWINCH', this._resizeHandler);
+    this.write(`${ESC}[?1006l${ESC}[?1000l`);
   }
 
   write(s) { this.stdout.write(s); }
@@ -49,8 +52,17 @@ export class Terminal {
   // Key dispatch -------------------------------------------------------------
 
   _dispatch(data) {
-    // Process the chunk as a sequence so mixed input (printable + control,
-    // e.g. "ab\r" or "a\x7f" delivered in one read) is never dropped.
+    // Pasted blocks arrive as one chunk containing newlines. Treating each
+    // newline as Enter would submit many times (aider/goose paste safety),
+    // so a paste inserts newlines; a lone Enter/CRLF still submits.
+    // Heuristic: paste = no escapes, has a line break, and either has >1
+    // line break or has text after a line break (so "ab\r" = typed+Enter,
+    // but "a\nb" / "a\nb\n" = paste).
+    const hasNewline = data.includes('\n') || data.includes('\r');
+    const hasEsc = data.includes(ESC);
+    const breaks = (data.match(/\r\n|\r|\n/g) || []).length;
+    const isPaste = !hasEsc && hasNewline && (breaks > 1 || /(\r\n|\r|\n)./.test(data));
+
     let i = 0;
     while (i < data.length) {
       const ch = data[i];
@@ -59,6 +71,17 @@ export class Terminal {
       if (ch === ESC) {
         const consumed = this._dispatchEscape(data, i);
         i += consumed;
+        continue;
+      }
+
+      // Newlines.
+      if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && data[i + 1] === '\n') i += 1; // swallow CRLF as one
+        // Ctrl+J is a bare LF (0x0a) — use it as literal newline (goose).
+        // CR / CRLF is Enter (submit), unless this is a paste chunk.
+        const isCtrlJ = ch === '\n';
+        this._emit({ key: (isPaste || isCtrlJ) ? 'newline' : 'enter' });
+        i += 1;
         continue;
       }
 
@@ -77,7 +100,7 @@ export class Terminal {
 
   _controlKey(ch) {
     switch (ch) {
-      case '\r': case '\n': return 'enter';
+      case '\r': case '\n': return 'enter'; // handled in _dispatch
       case '\t': return 'tab';
       case '\x7f': case '\b': return 'backspace';
       case '\x03': return 'ctrl-c';
@@ -90,6 +113,7 @@ export class Terminal {
       case '\x05': return 'end';
       case '\x02': return 'word-left';
       case '\x06': return 'word-right';
+      case '\x0a': return 'newline'; // Ctrl+J (goose/aider-style literal newline)
       default: return null;
     }
   }
@@ -110,6 +134,17 @@ export class Terminal {
       const end = Math.min(k + 1, data.length);
       const seq = data.slice(i + 2, end);
       const consumed = end - i;
+      if (seq.startsWith('<')) {
+        // SGR mouse report: <button;x;y M (press) / m (release).
+        // Wheel: button 64 = up, 65 = down. Releases are ignored so one
+        // wheel notch scrolls exactly once. Other buttons: not used.
+        if (seq.endsWith('M')) {
+          const btn = parseInt(seq.slice(1), 10);
+          if (btn === 64) this._emit({ key: 'wheel-up' });
+          else if (btn === 65) this._emit({ key: 'wheel-down' });
+        }
+        return consumed;
+      }
       const map = {
         A: 'up', B: 'down', C: 'right', D: 'left',
         H: 'home', F: 'end',
@@ -117,6 +152,11 @@ export class Terminal {
         '1~': 'home', '2~': 'insert', '3~': 'delete',
         '4~': 'end', '5~': 'pageup', '6~': 'pagedown',
         '7~': 'home', '8~': 'end',
+        // Modifier variants.
+        '1;2A': 'shift-up', '1;2B': 'shift-down',
+        '5;2~': 'pageup', '6;2~': 'pagedown',
+        // Newline (Shift/Ctrl+Alt variants reported by some terminals).
+        '13;2u': 'newline', '27;2;13~': 'newline',
       };
       if (map[seq]) this._emit({ key: map[seq] });
       else if (seq === '1;5C' || seq === '1;5D') this._emit({ key: seq.endsWith('C') ? 'word-right' : 'word-left' });
@@ -133,6 +173,8 @@ export class Terminal {
       if (map[data[i + 2]]) this._emit({ key: map[data[i + 2]] });
       return 3;
     }
+    // Alt+Enter (ESC followed by CR/LF) = newline (multiline input).
+    if (next === '\r' || next === '\n') { this._emit({ key: 'newline' }); return 2; }
     // Alt+char (ESC + printable): treat as the plain character.
     this._emit({ key: 'char', char: next });
     return 2;
@@ -207,6 +249,11 @@ export class LineEditor {
 
   killLine() { this.value = this.value.slice(0, this.cursor); this._closeCompletion(); }
   killToStart() { this.value = this.value.slice(this.cursor); this.cursor = 0; this._closeCompletion(); }
+
+  /** Insert a newline at the cursor (used by Shift/Alt+Enter multiline). */
+  newline() {
+    this.insert('\n');
+  }
 
   submit() {
     const text = this.value;

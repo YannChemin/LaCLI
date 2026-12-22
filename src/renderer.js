@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import {
-  themeFor, paint, fg, bg, mix, RESET, BOLD, DIM, ITALIC,
+  themeFor, paletteFromGnome, paint, fg, bg, mix, RESET, BOLD, DIM, ITALIC,
 } from './theme.js';
 
 const ANSI_LEN = /\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07|\x1b[=>]/g;
@@ -129,7 +129,9 @@ export class Renderer {
     this.busyLabel = '';
     this.statusText = '';
     this.completion = null; // {items, index}
-    this._drawn = 0;
+    this.scroll = 0;        // lines scrolled up from the bottom (0 = follow)
+    this._viewportH = 0;    // transcript viewport height from the last draw
+    this._streamBuf = '';
     this.onThemeChange = onThemeChange;
   }
 
@@ -143,54 +145,72 @@ export class Renderer {
 
   // --- transcript -----------------------------------------------------------
 
-  /** Append raw (already-styled) lines to the transcript. */
-  append(lines) {
+  /** Append raw (already-styled) lines to the transcript. `follow: false`
+   *  keeps the current scroll position (used when a stream commits while
+   *  the user reads back-history). */
+  append(lines, { follow = true } = {}) {
     const width = Math.max(20, this.term.cols - 1);
     for (const line of lines) {
       for (const w of wrapAnsi(line, width)) this.lines.push(w);
     }
-    this._drawn = Math.min(this._drawn, this.lines.length);
+    // Safety cap for very long sessions; scroll clamps in draw() anyway.
+    if (this.lines.length > 50000) this.lines = this.lines.slice(-40000);
+    if (follow) this.scroll = 0;
     this.draw();
   }
 
-  appendText(text) {
-    this.append(text.split('\n'));
+  appendText(text, follow = true) {
+    this.append(text.split('\n'), { follow });
   }
 
-  /** Streaming assistant text: accumulate then re-render the tail. */
+  /** Scroll the transcript. Positive delta = up (back into history),
+   *  negative = down (toward the newest line). Clamped to [0, maxScroll]. */
+  scrollBy(delta) {
+    const max = Math.max(0, this.lines.length - this._viewportH);
+    const next = Math.min(max, Math.max(0, (this.scroll | 0) + delta));
+    if (next !== (this.scroll | 0)) {
+      this.scroll = next;
+      this.draw();
+    }
+  }
+
+  /** Scroll one viewport page (dir +1 = up into history, -1 = down). */
+  scrollPage(dir) {
+    this.scrollBy(dir * Math.max(1, Math.floor(this._viewportH * 0.9)));
+  }
+
+  jumpToBottom() {
+    if (this.scroll !== 0) { this.scroll = 0; this.draw(); }
+  }
+
+  /** Streaming assistant text: the live tail is rendered as its own block
+   *  in draw() and committed to the transcript exactly once by endStream().
+   *  Keeping it out of this.lines avoids both failure modes of the old
+   *  tail-in-transcript approach: stale snapshot rows (the incremental
+   *  _drawn pointer skipped shortened tails) and a duplicated final copy. */
   beginStream() {
     this._streamBuf = '';
-    this._streamStart = this.lines.length;
+    this.scroll = 0;
   }
 
   streamChunk(chunk) {
     this._streamBuf += chunk;
-    this._renderStreamTail();
+    this.draw();
   }
 
   endStream() {
+    // Commit to the transcript without yanking the view: if the user
+    // scrolled back while the response streamed, they keep reading.
     if (this._streamBuf) {
-      this.appendText(this._streamBuf);
+      const rendered = renderMarkdown(this._streamBuf, this.p);
+      this.append(rendered, { follow: false });
     }
     this._streamBuf = '';
-    this._streamStart = null;
-  }
-
-  _renderStreamTail() {
-    const width = Math.max(20, this.term.cols - 1);
-    const rendered = [];
-    for (const line of this._streamBuf.split('\n')) {
-      for (const w of wrapAnsi(line, width)) rendered.push(w);
-    }
-    // Replace previous tail.
-    this.lines.length = Math.min(this.lines.length, this._streamStart ?? this.lines.length);
-    this.lines.push(...rendered);
-    this.draw();
   }
 
   clearTranscript() {
     this.lines = [];
-    this._drawn = 0;
+    this.scroll = 0;
     this.term.clearScreen();
     this.draw();
   }
@@ -224,7 +244,6 @@ export class Renderer {
 
   repaintAll() {
     this.term.clearScreen();
-    this._drawn = 0;
     this.draw();
   }
 
@@ -233,32 +252,65 @@ export class Renderer {
     const p = this.p;
     const width = Math.max(20, t.cols - 1);
 
-    // Transcript region: everything except prompt+completion+status.
     const promptBlock = this._renderPrompt(width);
     const completionBlock = this.completion ? this._renderCompletion(width) : [];
     const statusBlock = this.statusText ? [this._renderStatus(width)] : [];
-    const reserved = promptBlock.length + completionBlock.length + statusBlock.length + (this.busy ? 1 : 0);
-    const transcriptHeight = Math.max(1, t.rows - reserved);
-
-    // Keep only the last transcriptHeight lines.
-    if (this.lines.length > transcriptHeight) {
-      this.lines = this.lines.slice(this.lines.length - transcriptHeight);
-      this._drawn = 0;
+    let streamBlock = [];
+    if (this._streamBuf) {
+      // Render the live buffer as markdown (goose-style: re-render the safe
+      // whole buffer; cheap at terminal sizes). endStream() commits the same
+      // rendered form so there's no visual jump at completion.
+      const rendered = renderMarkdown(this._streamBuf, this.p);
+      for (const line of rendered) {
+        for (const w of wrapAnsi(line, width)) streamBlock.push(w);
+      }
+      // A response taller than the screen keeps only its last rows.
+      const base = (this.busy ? 1 : 0) + completionBlock.length
+        + promptBlock.length + statusBlock.length;
+      const maxStream = Math.max(1, t.rows - base);
+      if (streamBlock.length > maxStream) streamBlock = streamBlock.slice(streamBlock.length - maxStream);
     }
 
-    // Draw transcript lines that changed. Every screen row we write is
-    // cleared immediately before being written, so no blanket clear is
-    // needed here: erasing line 1 up front would wipe the first transcript
-    // line on every repaint, since only lines >= _drawn get rewritten.
-    for (let i = this._drawn; i < this.lines.length; i++) {
+    // Bottom-pinned stack: stream tail, busy line, completion popup,
+    // a thin separator, the prompt, status — the prompt sits just above
+    // the status line at the very bottom (Vibe / Claude Code style). The
+    // transcript viewport fills everything above it and scrolls.
+    const sep = paint('dim', '─'.repeat(width), p);
+    const reserved = streamBlock.length + (this.busy ? 1 : 0)
+      + completionBlock.length + 1 + promptBlock.length + statusBlock.length;
+    const stackTop = Math.max(1, t.rows - reserved + 1);
+    const viewportH = Math.max(0, stackTop - 1);
+    this._viewportH = viewportH;
+
+    // Clamp the scroll offset (0 = following the latest line).
+    const maxScroll = Math.max(0, this.lines.length - viewportH);
+    this.scroll = Math.min(Math.max(0, this.scroll | 0), maxScroll);
+
+    // Visible window: the newest lines ending `scroll` above the bottom,
+    // plus a dim marker when history is hidden above.
+    let visible = [];
+    if (viewportH > 0) {
+      let take = viewportH;
+      if (this.scroll > 0) {
+        visible.push(paint('dim',
+          `  ↑ ${this.scroll} line${this.scroll === 1 ? '' : 's'} above — wheel or pgup/pgdn to scroll`, p));
+        take -= 1;
+      }
+      const end = this.lines.length - this.scroll;
+      visible = visible.concat(this.lines.slice(Math.max(0, end - take), end));
+    }
+
+    // Full-viewport repaint: every row is cleared then written, so shrink,
+    // scroll and stream changes can never leave stale rows behind (the old
+    // incremental _drawn approach did, once per class of layout change).
+    for (let i = 0; i < viewportH; i++) {
       t.moveTo(1 + i, 1);
       t.clearLine();
-      t.write(this.lines[i]);
+      if (visible[i]) t.write(visible[i]);
     }
-    this._drawn = this.lines.length;
 
-    // Position below transcript.
-    let row = Math.min(t.rows, this.lines.length + 1);
+    // Bottom stack.
+    let row = stackTop;
     const place = (line) => {
       if (row > t.rows) return;
       t.moveTo(row, 1);
@@ -267,13 +319,14 @@ export class Renderer {
       row += 1;
     };
 
+    for (const line of streamBlock) place(line);
     if (this.busy) {
       place(this._renderBusy(width));
     }
     for (const line of completionBlock) place(line);
-    // Remember where the prompt block actually lands: `row` keeps advancing
-    // through the clear-below loop, so it can no longer be used to locate
-    // the prompt afterwards.
+    // Separator delineates transcript/output (above) from input (below).
+    place(sep);
+    // Remember where the prompt block actually lands for the caret.
     const promptStart = row;
     for (const line of promptBlock) place(line);
     for (const line of statusBlock) place(line);
@@ -303,35 +356,52 @@ export class Renderer {
     const cursor = this._promptCursor ?? value.length;
     const placeholder = this._promptPlaceholder ?? '';
     const promptChar = this.busy ? ' ' : paint('accent', '❯', p, { bold: true });
-    const prefix = `${promptChar} `;
+    const prefixFirst = `${promptChar} `;
+    const prefixCont = '  ';
 
-    let text;
-    let cursorOffset;
-    if (!value && placeholder) {
-      text = `${prefix}${paint('dim', placeholder, p, { italic: true })}`;
-      cursorOffset = visibleWidth(prefix);
-    } else {
-      const before = value.slice(0, cursor);
-      const at = value.slice(cursor);
-      text = `${prefix}${before}${at ? fg(p.cursor) + at + RESET : ''}`;
-      cursorOffset = visibleWidth(prefix + before);
+    // Multiline (Shift+Enter / Ctrl+J / paste): split into logical lines,
+    // prefix the first with the prompt glyph and continuations with spaces.
+    const logical = value.split('\n');
+    const cursorLine = (value.slice(0, cursor).match(/\n/g) || []).length;
+    const cursorColInLine = cursor - (value.lastIndexOf('\n', cursor - 1) + 1);
+
+    const out = [];
+    this._promptCursorRow = 0;
+    this._promptCursorCol = visibleWidth(prefixFirst) + 1;
+
+    for (let i = 0; i < logical.length; i++) {
+      const prefix = i === 0 ? prefixFirst : prefixCont;
+      const lineText = logical[i];
+      const isCursorLine = i === cursorLine;
+
+      let rendered;
+      if (!value && placeholder && i === 0 && logical.length === 1) {
+        rendered = `${prefix}${paint('dim', placeholder, p, { italic: true })}`;
+      } else if (isCursorLine) {
+        const before = lineText.slice(0, cursorColInLine);
+        const at = lineText.slice(cursorColInLine);
+        rendered = `${prefix}${before}${at ? fg(p.cursor) + at + RESET : ''}`;
+      } else {
+        rendered = `${prefix}${lineText}`;
+      }
+
+      const wrapped = hardSplit(rendered, width);
+      if (isCursorLine) {
+        const rowsBefore = out.length;
+        const col = visibleWidth(prefix) + visibleWidth(lineText.slice(0, cursorColInLine));
+        let off = col;
+        let rowIdx = 0;
+        while (rowIdx < wrapped.length - 1 && off >= visibleWidth(wrapped[rowIdx])) {
+          off -= visibleWidth(wrapped[rowIdx]);
+          rowIdx += 1;
+        }
+        this._promptCursorRow = rowsBefore + rowIdx;
+        this._promptCursorCol = off + 1;
+      }
+      out.push(...wrapped);
     }
 
-    // Long input wraps instead of overflowing: a line wider than the
-    // terminal would wrap past the last row and desync every absolute
-    // cursor placement.
-    const lines = hardSplit(text, width);
-
-    // Map the edit point onto the wrapped block.
-    let off = cursorOffset;
-    let rowIdx = 0;
-    while (rowIdx < lines.length - 1 && off >= visibleWidth(lines[rowIdx])) {
-      off -= visibleWidth(lines[rowIdx]);
-      rowIdx += 1;
-    }
-    this._promptCursorRow = rowIdx;
-    this._promptCursorCol = off + 1;
-    return lines;
+    return out.length ? out : [prefixFirst];
   }
 
   _renderCompletion(width) {

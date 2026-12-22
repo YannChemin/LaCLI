@@ -1,3 +1,19 @@
+lacli (0.2.0) unstable; urgency=medium
+
+  * Pin the input prompt to the bottom of the screen (status line last,
+    prompt above it) and make the transcript scrollable (PgUp/PgDn,
+    mouse wheel, Shift+Up/Down) with a "N lines above" marker.
+  * Fix streaming: render the live tail as a single re-placed block and
+    commit it to the transcript once (no stale snapshots, no duplicate).
+  * Fix prompt caret placement and wrapped long-input handling; fix CSI
+    key decoding (arrows/home/end/delete) so editing works.
+  * /model now lists every provider (local servers auto-detected) and
+    switches provider when a model belongs to another one.
+  * Private endpoints configurable via "providers" in
+    ~/.config/lacli/config.json (not baked into the package).
+
+ -- Yann Chemin <yann.chemin@example.com>  Mon, 21 Dec 2026 09:00:00 +0000
+
 lacli (0.1.0) unstable; urgency=medium
 
   * Initial release. Zen terminal agent with live GNOME theme

@@ -76,15 +76,55 @@ test('Terminal: mixed printable + control chunks are not dropped', () => {
   ]);
 });
 
-test('Renderer: caret stays on the prompt line, not at the screen bottom', () => {
+test('Terminal: multiline/newline keys and paste are safe', () => {
+  const t = new Terminal();
+  const events = [];
+  t.onKey((ev) => events.push(ev));
+  // Ctrl+J = literal newline
+  t._dispatch('\n');
+  // Alt+Enter (ESC + CR)
+  t._dispatch('\x1b\r');
+  // Pasted multi-line chunk must NOT submit; it inserts newlines.
+  t._dispatch('line1\nline2\n');
+  // A single CR is still Enter (submit).
+  t._dispatch('\r');
+  assert.deepEqual(events.map((e) => e.key || e.text), [
+    'newline',
+    'newline',
+    'chars', 'newline', 'chars', 'newline', // paste: "line1", nl, "line2", nl
+    'enter',
+  ]);
+  // Confirm the paste text was preserved.
+  const texts = events.filter((e) => e.key === 'chars').map((e) => e.text);
+  assert.deepEqual(texts, ['line1', 'line2']);
+});
+
+test('Terminal: scroll keys and mouse wheel decode', () => {
+  const t = new Terminal();
+  const events = [];
+  t.onKey((ev) => events.push(ev));
+  t._dispatch('\x1b[<64;12;5M'); // wheel up (press)
+  t._dispatch('\x1b[<64;12;5m'); // wheel up (release): ignored
+  t._dispatch('\x1b[<65;12;5M'); // wheel down
+  t._dispatch('\x1b[1;2A');      // shift-up
+  t._dispatch('\x1b[1;2B');      // shift-down
+  t._dispatch('\x1b[5;2~');      // shift-PgUp
+  t._dispatch('\x1b[6;2~');      // shift-PgDn
+  assert.deepEqual(events.map((e) => e.key), [
+    'wheel-up', 'wheel-down', 'shift-up', 'shift-down', 'pageup', 'pagedown',
+  ]);
+});
+
+test('Renderer: caret is pinned to the prompt line, not at the screen bottom', () => {
   const term = new MockTerm(80, 24);
   const r = new Renderer(term, {});
   r.setPrompt('hello world', 11, { placeholder: 'ask' });
   r.setStatus('status here');
-  // Caret must sit right after the typed text on the prompt row (row 1),
-  // not near row 24 — the old clear-below loop corrupted the row estimate.
-  assert.deepEqual(term.cursor, [1, visibleWidth('❯ hello world') + 1]);
-  assert.ok(term.cursor[0] <= 2);
+  // Bottom-pinned layout: status on the last row, prompt just above it,
+  // caret right after the typed text on the prompt row.
+  assert.equal(term.line(24).includes('status here'), true);
+  assert.equal(term.line(23).includes('hello world'), true);
+  assert.deepEqual(term.cursor, [23, visibleWidth('❯ hello world') + 1]);
 });
 
 test('Renderer: transcript line 1 survives later repaints', () => {
@@ -94,14 +134,47 @@ test('Renderer: transcript line 1 survives later repaints', () => {
   // Repaints that used to erase row 1 with a blanket clearLine at (1,1).
   r.setPrompt('typing', 6, {});
   r.setBusy(true, 'thinking');
-  assert.ok(term.line(3).includes('thinking'));
+  // Transcript stays at the top; busy line + separator + prompt in bottom stack.
   assert.equal(term.line(1), 'first user line');
+  assert.equal(term.line(2), 'second line');
+  assert.ok(term.line(22).includes('thinking'));
+  assert.ok(term.line(23).includes('─')); // separator above prompt
   r.setBusy(false);
   r.setPrompt('', 0, { placeholder: 'ask' });
   assert.equal(term.line(1), 'first user line');
   assert.equal(term.line(2), 'second line');
-  // Prompt lands below the transcript.
-  assert.ok(term.line(3).includes('❯'));
+  // Separator + prompt pinned to the bottom.
+  assert.ok(term.line(23).includes('─'));
+  assert.ok(term.line(24).includes('ask'));
+});
+
+test('Renderer: streaming shows each line exactly once (no stale snapshots, no duplicate commit)', () => {
+  const term = new MockTerm(60, 24);
+  const r = new Renderer(term, {});
+  r.append(['user line']);
+  r.setBusy(true, 'thinking');
+
+  const countLine = (needle) =>
+    term.grid.filter((row) => row.join('').includes(needle)).length;
+
+  const text = 'Alpha beta gamma.\nDelta epsilon zeta.\nEta theta iota.';
+  // Feed in small chunks so intermediate renders are shorter than the final.
+  r.beginStream();
+  for (let i = 0; i < text.length; i += 5) {
+    r.streamChunk(text.slice(i, i + 5));
+    // Mid-stream: nothing may appear twice on screen.
+    assert.ok(countLine('Alpha beta gamma.') <= 1, `dup after ${i + 5} chars`);
+  }
+  assert.equal(countLine('Delta epsilon zeta.'), 1);
+  assert.equal(countLine('Eta theta iota.'), 1);
+
+  // Commit: the text joins the transcript exactly once, below the user line.
+  r.endStream();
+  r.setBusy(false);
+  assert.equal(countLine('Alpha beta gamma.'), 1);
+  assert.equal(countLine('Delta epsilon zeta.'), 1);
+  assert.equal(countLine('Eta theta iota.'), 1);
+  assert.equal(countLine('user line'), 1);
 });
 
 test('Renderer: long prompt wraps and the caret follows the wrapped row', () => {
@@ -110,16 +183,51 @@ test('Renderer: long prompt wraps and the caret follows the wrapped row', () => 
   const long = 'x'.repeat(120);
   r.setPrompt(long, 120, {});
   // Width = 39; '❯ ' + 120 x's = 122 cols => rows of 39/39/39/5.
-  assert.ok(term.line(1).includes('❯'));
-  assert.ok(term.line(2).includes('x'));
-  assert.ok(term.line(3).includes('x'));
-  assert.equal(term.line(4), 'xxxxx');
+  // Bottom-pinned: separator on row 16, 4-line prompt on rows 17-20.
+  assert.ok(term.line(16).includes('─'));
+  assert.ok(term.line(17).includes('❯'));
+  assert.ok(term.line(18).includes('x'));
+  assert.ok(term.line(19).includes('x'));
+  assert.equal(term.line(20), 'xxxxx');
   // Caret sits after the last x on the final wrapped row.
-  assert.deepEqual(term.cursor, [4, 6]);
+  assert.deepEqual(term.cursor, [20, 6]);
   // Nothing overflows the terminal width.
   for (let i = 0; i < term.rows; i++) {
     assert.ok(visibleWidth(term.grid[i].join('')) <= term.cols);
   }
+});
+
+test('Renderer: transcript scrolls back and follows new content', () => {
+  const term = new MockTerm(60, 20);
+  const r = new Renderer(term, {});
+  r.setStatus('st');
+  for (let i = 1; i <= 30; i++) r.append([`line-${i}`]);
+  // Viewport = rows 1-17 (separator 18, prompt 19, status 20); newest 17 lines visible.
+  assert.equal(term.line(1), 'line-14');
+  assert.equal(term.line(17), 'line-30');
+  assert.ok(term.line(18).includes('─'));
+  assert.ok(term.line(19).includes('❯'));
+
+  // Scroll up 5: dim marker on row 1, window ends at line-25.
+  r.scrollBy(5);
+  assert.ok(term.line(1).includes('↑ 5'));
+  assert.equal(term.line(17), 'line-25');
+
+  // Scroll past the bottom clamps back to following.
+  r.scrollPage(-1);
+  assert.equal(term.line(17), 'line-30');
+  assert.equal(r.scroll, 0);
+
+  // New content follows automatically…
+  r.append(['fresh']);
+  assert.equal(term.line(17), 'fresh');
+
+  // …but scrolling back mid-stream is not yanked by chunks or the commit.
+  r.beginStream();
+  r.scrollBy(3);
+  r.streamChunk('partial answer');
+  r.endStream();
+  assert.equal(r.scroll, 3);
 });
 
 test('LineEditor: insert, cursor, backspace', () => {

@@ -96,6 +96,15 @@ everything. These are the traps that have already bitten once:
   does *not* close with RESET, update the carry-over logic.
 - **Wide chars:** `visibleWidth()` counts East-Asian wide chars as 2. Any
   new width math must go through it, never `str.length`.
+- **Streaming tail is not transcript.** `beginStream/streamChunk/endStream`
+  keep the live text in `_streamBuf`; `draw()` renders it as its own block
+  below the transcript (re-placed from scratch each draw, clear-below loop
+  erases stale rows) and `endStream()` commits it to `this.lines` exactly
+  once. Never push stream text into `this.lines` during streaming and never
+  `appendText` it twice — the old tail-in-transcript design left stale
+  snapshot rows (incremental `_drawn` skipped shortened tails) and then
+  duplicated the whole answer at commit. Regression test: "streaming shows
+  each line exactly once" in `test/core.test.js`.
 - **Caret mapping for wrapped prompts:** `_renderPrompt` returns an array of
   lines and stores `_promptCursorRow` (index within the block) +
   `_promptCursorCol`. `draw()` adds the row to `promptStart`.

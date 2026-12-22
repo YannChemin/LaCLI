@@ -135,6 +135,49 @@ package):
 
 Custom providers appear in `/provider` and `/model` like built-ins.
 
+### Running mistral-large-latest from a network server
+
+To use `mistral-large-latest` served from a machine on your network
+(e.g. `10.42.0.89` running Ollama or vLLM on port `11434`), point the
+`custom` provider at it:
+
+```sh
+export LACLI_API_BASE=http://10.42.0.89:11434/v1   # Ollama
+export LACLI_API_KEY=ollama                        # any non-empty string
+export LACLI_MODEL=mistral-large-latest
+lacli
+```
+
+Or declare it persistently in `~/.config/lacli/config.json`:
+
+```json
+{
+  "provider": "mistral-net",
+  "model": "mistral-large-latest",
+  "providers": {
+    "mistral-net": {
+      "name": "Mistral (10.42.0.89)",
+      "kind": "openai",
+      "baseURL": "http://10.42.0.89:11434/v1",
+      "apiKeyEnv": ["MISTRAL_NET_API_KEY"],
+      "models": [{ "id": "mistral-large-latest", "label": "Mistral Large (net)" }],
+      "defaultModel": "mistral-large-latest"
+    }
+  }
+}
+```
+
+Then run `lacli` and switch with `/provider mistral-net`. The model is
+also listed under `/model` once the server is reachable.
+
+Notes:
+
+- If the endpoint requires no auth, set `LACLI_API_KEY` to a placeholder
+  (`ollama`, `none`, …); some servers reject requests without one.
+- For vLLM/TGI instead of Ollama, use the server's port (commonly `8000`)
+  and the model id it exposes.
+- Verify reachability first: `curl http://10.42.0.89:11434/v1/models`.
+
 ## Layout
 
 ```

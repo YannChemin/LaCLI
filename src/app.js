@@ -102,6 +102,9 @@ export class App {
   // --- input handling ----------------------------------------------------------
 
   onKey(ev) {
+    // Scrolling works at all times, including while the agent runs.
+    if (this.handleScroll(ev.key)) return;
+
     if (this.running) {
       if (ev.key === 'escape' || ev.key === 'ctrl-c') {
         this.abort?.abort();
@@ -110,9 +113,16 @@ export class App {
       return; // swallow input while agent works
     }
 
+    const now = Date.now();
+    if (ev.key !== 'ctrl-c') this._lastCtrlC = 0;
+
     switch (ev.key) {
       case 'enter':
         this.onSubmit(this.editor.submit());
+        break;
+      case 'newline':
+        this.editor.newline();
+        this.refreshPrompt();
         break;
       case 'tab':
         if (this.editor.completion) this.editor.completeNext();
@@ -134,10 +144,22 @@ export class App {
       case 'delete': this.editor.delete(); this.refreshPrompt(); break;
       case 'ctrl-u': this.editor.killToStart(); this.refreshPrompt(); break;
       case 'ctrl-k': this.editor.killLine(); this.refreshPrompt(); break;
+      case 'ctrl-g': this.renderer.jumpToBottom(); break;
       case 'ctrl-l': this.renderer.repaintAll(); break;
       case 'ctrl-c':
-        if (this.editor.value) { this.editor.reset(); this.refreshPrompt(); }
-        else this.stop();
+        // Double-ctrl-c to quit when the line is empty (aider pattern):
+        // first press clears/arms, second within 2s exits. A lone press
+        // on a non-empty line just clears the draft.
+        if (this.editor.value) {
+          this._lastCtrlC = 0;
+          this.editor.reset();
+          this.refreshPrompt();
+        } else if (this._lastCtrlC && (now - this._lastCtrlC) < 2000) {
+          this.stop();
+        } else {
+          this._lastCtrlC = now;
+          this.renderer.appendText(paint('dim', '  (ctrl-c again to quit)', this.palette));
+        }
         break;
       case 'ctrl-d':
         if (!this.editor.value) this.stop();
@@ -159,6 +181,19 @@ export class App {
         break;
       default:
         break;
+    }
+  }
+
+  handleScroll(key) {
+    // Renderer convention: positive delta scrolls up (back into history).
+    switch (key) {
+      case 'pageup': this.renderer.scrollPage(1); return true;
+      case 'pagedown': this.renderer.scrollPage(-1); return true;
+      case 'shift-up': this.renderer.scrollBy(1); return true;
+      case 'shift-down': this.renderer.scrollBy(-1); return true;
+      case 'wheel-up': this.renderer.scrollBy(3); return true;
+      case 'wheel-down': this.renderer.scrollBy(-3); return true;
+      default: return false;
     }
   }
 
@@ -227,9 +262,29 @@ export class App {
       this.abort = null;
       this.renderer.setBusy(false);
       this.renderer.endStream();
+      this.repairToolCalls();
       this.updateStatus();
       this.saveSession();
       this.refreshPrompt();
+    }
+  }
+
+  /** Goose-style interrupt repair: an interrupted turn can leave an
+   *  assistant tool_call with no tool results, which breaks the next
+   *  request. Synthesize error results so the conversation stays valid. */
+  repairToolCalls() {
+    const last = this.messages[this.messages.length - 1];
+    if (last?.role !== 'assistant' || !last.tool_calls?.length) return;
+    const answered = new Set(
+      this.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id),
+    );
+    for (const tc of last.tool_calls) {
+      if (!answered.has(tc.id)) {
+        this.messages.push({
+          role: 'tool', tool_call_id: tc.id,
+          content: 'Interrupted by the user.',
+        });
+      }
     }
   }
 
@@ -264,6 +319,7 @@ export class App {
       }
     } catch (err) {
       if (err.name === 'AbortError') {
+        this.renderer.endStream(); // commit partial text before the note
         this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
         return 'interrupted';
       }
@@ -320,6 +376,9 @@ export class App {
   }
 
   async confirmTool(name, summary) {
+    // Read-only inspection is safe by default; mutating/exec tools still ask.
+    const READ_ONLY = new Set(['read', 'glob', 'grep']);
+    if (READ_ONLY.has(name)) return true;
     // Simple y/N confirmation: temporarily take over the key listener.
     return new Promise((resolve) => {
       const p = this.palette;
@@ -364,9 +423,11 @@ export class App {
     lines.push('');
     lines.push(paint('fg', 'keys', p, { bold: true }));
     const keys = [
-      ['enter', 'send'], ['tab / shift-tab', 'complete'], ['↑ ↓', 'history'],
-      ['ctrl+u / ctrl+k', 'cut line'], ['ctrl+l', 'redraw'], ['esc', 'interrupt'],
-      ['ctrl+d / ctrl+c', 'quit (empty line)'], ['ctrl+z', 'suspend'],
+      ['enter', 'send'], ['alt+enter / ctrl+j', 'newline in prompt'],
+      ['tab / shift-tab', 'complete'], ['↑ ↓', 'history'],
+      ['pgup / pgdn · wheel', 'scroll transcript'], ['ctrl+g', 'jump to bottom'],
+      ['ctrl+u / ctrl+k', 'cut line'], ['ctrl+l', 'redraw'], ['esc', 'interrupt run'],
+      ['ctrl+c (×2) / ctrl+d', 'quit (empty line)'], ['ctrl+z', 'suspend'],
     ];
     for (const [k, d] of keys) {
       lines.push(`  ${paint('accent2', k.padEnd(22), p)} ${paint('dim', d, p)}`);
