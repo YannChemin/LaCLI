@@ -1,0 +1,26 @@
+{
+  "name": "lacli",
+  "version": "0.1.0",
+  "description": "LaCLI — an unlicensed, zen-minimal terminal coding agent that adapts to your GNOME theme.",
+  "type": "module",
+  "license": "Unlicense",
+  "bin": {
+    "lacli": "bin/lacli.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node bin/lacli.js",
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "cli",
+    "tui",
+    "agent",
+    "llm",
+    "gnome",
+    "zen",
+    "minimal"
+  ]
+}

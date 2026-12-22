@@ -1,0 +1,565 @@
+// ---------------------------------------------------------------------------
+// LaCLI application: wires terminal, renderer, theme watcher, agent loop,
+// commands, and session persistence.
+// ---------------------------------------------------------------------------
+
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+
+import { Terminal, LineEditor } from './terminal.js';
+import { Renderer, renderMarkdown, visibleWidth } from './renderer.js';
+import {
+  detectTheme, watchGnomeTheme, themeFor, paint, RESET, BOLD, DIM, ITALIC, fg, bg,
+} from './theme.js';
+import { Config, PROVIDERS, CONFIG_PATH } from './config.js';
+import { chatStream, LLMError } from './llm.js';
+import { TOOL_DEFS, runTool } from './tools.js';
+import { buildCommands, slashCompleter } from './commands.js';
+
+const SYSTEM_PROMPT = `You are LaCLI, a concise terminal coding agent.
+You help with coding tasks: reading, writing, editing files, running commands, searching code.
+Work directly and efficiently. Prefer small, verifiable steps.
+When a task is done, say so briefly. Never pad answers.
+Use tools when they help; do not narrate every tool call at length.
+Format responses in markdown suitable for a terminal (short lines, code fences).`;
+
+const SESSIONS_DIR = join(homedir(), '.local', 'share', 'lacli', 'sessions');
+
+export class App {
+  constructor(opts = {}) {
+    this.opts = opts;
+    this.cwd = process.cwd();
+    this.cfg = new Config();
+    this.term = new Terminal({ onResize: () => this.renderer?.draw() });
+    this.themeMode = opts.theme || detectTheme();
+    this.palette = themeFor(this.themeMode);
+    this.renderer = new Renderer(this.term, { palette: this.palette });
+    this.editor = new LineEditor({
+      history: [],
+      onComplete: (value) => this.complete(value),
+    });
+    this.commands = buildCommands(this);
+    this.slashComplete = slashCompleter(this.commands);
+    this.messages = [];
+    this.sessionId = randomUUID();
+    this.abort = null;
+    this.running = false;
+    this.transcriptLog = [];
+    this.usage = { prompt: 0, completion: 0 };
+  }
+
+  // --- lifecycle -------------------------------------------------------------
+
+  async start() {
+    this.term.enter();
+    this.term.hideCursor();
+    this.renderer.setPrompt('', 0, { placeholder: this.placeholder() });
+    this.updateStatus();
+
+    // Live GNOME theme adaptation.
+    this.stopThemeWatch = watchGnomeTheme((mode) => {
+      if (this.themeOverride) return; // user forced a theme
+      this.renderer.setTheme(mode);
+      this.themeMode = mode;
+      this.palette = themeFor(mode);
+      this.updateStatus();
+    });
+
+    this.term.onKey((ev) => this.onKey(ev));
+    this.loadSession();
+
+    if (this.opts.initialPrompt) {
+      this.onSubmit(this.opts.initialPrompt);
+    }
+  }
+
+  async stop() {
+    this.abort?.abort();
+    this.stopThemeWatch?.();
+    this.term.exit();
+    this.term.write(RESET);
+    this.term.showCursor();
+    this.term.write('\n');
+    process.exit(0);
+  }
+
+  placeholder() {
+    const m = this.cfg.modelId || 'no model';
+    return this.cfg.zen ? '' : `ask anything — /help for commands (${this.cfg.provider} · ${m})`;
+  }
+
+  updateStatus() {
+    if (this.cfg.zen) { this.renderer.setStatus(''); return; }
+    const model = this.cfg.modelId || 'no model';
+    const tokens = this.usage.prompt + this.usage.completion;
+    const tokenStr = tokens ? ` · ${tokens} tok` : '';
+    const approve = this.cfg.autoApprove ? ' · auto-approve' : '';
+    this.renderer.setStatus(`${this.cfg.provider} · ${model} · ${this.themeMode}${tokenStr}${approve}`);
+  }
+
+  // --- input handling ----------------------------------------------------------
+
+  onKey(ev) {
+    if (this.running) {
+      if (ev.key === 'escape' || ev.key === 'ctrl-c') {
+        this.abort?.abort();
+        return;
+      }
+      return; // swallow input while agent works
+    }
+
+    switch (ev.key) {
+      case 'enter':
+        this.onSubmit(this.editor.submit());
+        break;
+      case 'tab':
+        if (this.editor.completion) this.editor.completeNext();
+        this.refreshPrompt();
+        break;
+      case 'shift-tab':
+        if (this.editor.completion) this.editor.completePrev();
+        this.refreshPrompt();
+        break;
+      case 'up': this.editor.historyUp(); this.refreshPrompt(); break;
+      case 'down': this.editor.historyDown(); this.refreshPrompt(); break;
+      case 'left': this.editor.moveLeft(); this.refreshPrompt(); break;
+      case 'right': this.editor.moveRight(); this.refreshPrompt(); break;
+      case 'home': this.editor.home(); this.refreshPrompt(); break;
+      case 'end': this.editor.end(); this.refreshPrompt(); break;
+      case 'word-left': this.editor.moveWordLeft(); this.refreshPrompt(); break;
+      case 'word-right': this.editor.moveWordRight(); this.refreshPrompt(); break;
+      case 'backspace': this.editor.backspace(); this.refreshPrompt(); break;
+      case 'delete': this.editor.delete(); this.refreshPrompt(); break;
+      case 'ctrl-u': this.editor.killToStart(); this.refreshPrompt(); break;
+      case 'ctrl-k': this.editor.killLine(); this.refreshPrompt(); break;
+      case 'ctrl-l': this.renderer.repaintAll(); break;
+      case 'ctrl-c':
+        if (this.editor.value) { this.editor.reset(); this.refreshPrompt(); }
+        else this.stop();
+        break;
+      case 'ctrl-d':
+        if (!this.editor.value) this.stop();
+        break;
+      case 'ctrl-z':
+        // Suspend: leave alt screen, send SIGTSTP.
+        this.term.exit();
+        process.kill(process.pid, 'SIGTSTP');
+        break;
+      case 'char':
+        this.editor.insert(ev.char);
+        this.editor.requestCompletion();
+        this.refreshPrompt();
+        break;
+      case 'chars':
+        this.editor.insert(ev.text);
+        this.editor.requestCompletion();
+        this.refreshPrompt();
+        break;
+      default:
+        break;
+    }
+  }
+
+  refreshPrompt() {
+    this.renderer.setPrompt(this.editor.value, this.editor.cursor, { placeholder: this.placeholder() });
+    this.renderer.setCompletion(this.editor.completion);
+  }
+
+  complete(value) {
+    const slash = this.slashComplete(value);
+    if (slash.length) return slash;
+    return [];
+  }
+
+  // --- submission ---------------------------------------------------------------
+
+  async onSubmit(text) {
+    const trimmed = text.trim();
+    if (!trimmed) { this.refreshPrompt(); return; }
+
+    if (trimmed.startsWith('/')) {
+      await this.runCommand(trimmed);
+      this.refreshPrompt();
+      return;
+    }
+
+    this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${trimmed}`]);
+    this.transcriptLog.push({ role: 'user', text: trimmed });
+    this.messages.push({ role: 'user', content: trimmed });
+    this.refreshPrompt();
+    await this.agentLoop();
+  }
+
+  async runCommand(input) {
+    const parts = input.slice(1).split(/\s+/);
+    const name = parts[0].toLowerCase();
+    const args = parts.slice(1).join(' ');
+    const cmd = this.commands.find((c) => c.name === name);
+    if (!cmd) {
+      this.renderer.appendText(paint('err', `unknown command: /${name} — try /help`, this.palette));
+      return;
+    }
+    await cmd.run(args);
+    this.updateStatus();
+    this.saveSession();
+  }
+
+  // --- agent loop ----------------------------------------------------------------
+
+  async agentLoop() {
+    this.running = true;
+    this.abort = new AbortController();
+    this.renderer.setBusy(true, 'thinking');
+
+    const maxIterations = 24;
+    try {
+      for (let i = 0; i < maxIterations; i++) {
+        const result = await this.turn();
+        if (result === 'done') break;
+        if (result === 'interrupted') break;
+      }
+    } catch (err) {
+      this.handleError(err);
+    } finally {
+      this.running = false;
+      this.abort = null;
+      this.renderer.setBusy(false);
+      this.renderer.endStream();
+      this.updateStatus();
+      this.saveSession();
+      this.refreshPrompt();
+    }
+  }
+
+  async turn() {
+    const apiMessages = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      ...this.messages,
+    ];
+
+    let textBuf = '';
+    let toolCalls = [];
+    let streamed = false;
+
+    try {
+      for await (const ev of chatStream(this.cfg, {
+        messages: apiMessages,
+        tools: TOOL_DEFS,
+        signal: this.abort.signal,
+      })) {
+        if (ev.type === 'text') {
+          if (!streamed) { this.renderer.beginStream(); streamed = true; }
+          textBuf += ev.text;
+          this.renderer.streamChunk(ev.text);
+        } else if (ev.type === 'tool_calls') {
+          toolCalls.push(...ev.tool_calls);
+        } else if (ev.type === 'tool_call') {
+          toolCalls.push(ev.tool_call);
+        } else if (ev.type === 'usage') {
+          this.usage.prompt += ev.usage.prompt_tokens || 0;
+          this.usage.completion += ev.usage.completion_tokens || 0;
+        }
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
+        return 'interrupted';
+      }
+      throw err;
+    }
+
+    this.renderer.endStream();
+    streamed = false;
+
+    const assistantMsg = { role: 'assistant', content: textBuf || null };
+    if (toolCalls.length) assistantMsg.tool_calls = toolCalls;
+    this.messages.push(assistantMsg);
+    if (textBuf) this.transcriptLog.push({ role: 'assistant', text: textBuf });
+
+    if (!toolCalls.length) return 'done';
+
+    // Execute tools.
+    for (const tc of toolCalls) {
+      const name = tc.function.name;
+      let args;
+      try { args = JSON.parse(tc.function.arguments || '{}'); } catch { args = {}; }
+      const summary = this.toolSummary(name, args);
+
+      const approved = this.cfg.autoApprove || (await this.confirmTool(name, summary));
+      if (!approved) {
+        this.messages.push({
+          role: 'tool', tool_call_id: tc.id,
+          content: 'User denied this tool call.',
+        });
+        this.transcriptLog.push({ role: 'tool', text: `denied: ${summary}` });
+        continue;
+      }
+
+      this.renderer.append([paint('dim', `  ⚙ ${summary}`, this.palette)]);
+      const output = await runTool(name, tc.function.arguments, { cwd: this.cwd });
+      const shown = output.length > 600 ? output.slice(0, 600) + '\n…' : output;
+      this.renderer.append(shown.split('\n').map((l) => paint('dim', `  │ ${l}`, this.palette)));
+      this.transcriptLog.push({ role: 'tool', text: `${summary}\n${shown}` });
+      this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output });
+    }
+    return 'continue';
+  }
+
+  toolSummary(name, args) {
+    switch (name) {
+      case 'read': return `read ${args.path}`;
+      case 'write': return `write ${args.path} (${(args.content || '').length} chars)`;
+      case 'edit': return `edit ${args.path}`;
+      case 'bash': return `bash: ${args.command}`;
+      case 'glob': return `glob ${args.pattern}`;
+      case 'grep': return `grep /${args.pattern}/`;
+      default: return name;
+    }
+  }
+
+  async confirmTool(name, summary) {
+    // Simple y/N confirmation: temporarily take over the key listener.
+    return new Promise((resolve) => {
+      const p = this.palette;
+      this.renderer.append([
+        `${paint('warn', '  ? ', p, { bold: true })} allow ${paint('fg', summary, p)}? ${paint('dim', '[y/N]', p)}`,
+      ]);
+      const prev = this.term._listener;
+      this.term._listener = (ev) => {
+        const yes = ev.key === 'char' && (ev.char === 'y' || ev.char === 'Y');
+        const no = ev.key === 'char' && (ev.char === 'n' || ev.char === 'N')
+          || ev.key === 'escape' || ev.key === 'enter' || ev.key === 'ctrl-c';
+        if (yes || no) {
+          this.term._listener = prev;
+          resolve(yes);
+        }
+      };
+    });
+  }
+
+  handleError(err) {
+    const p = this.palette;
+    if (err instanceof LLMError) {
+      let msg = err.message;
+      if (err.status === 401) msg += ' — check your API key (/provider, env, or config)';
+      if (err.status === 429) msg += ' — rate limited, try again shortly';
+      this.renderer.appendText(paint('err', `  ✗ ${msg}`, p));
+    } else {
+      this.renderer.appendText(paint('err', `  ✗ ${err.message}`, p));
+    }
+    this.transcriptLog.push({ role: 'error', text: err.message });
+  }
+
+  // --- commands --------------------------------------------------------------------
+
+  cmdHelp() {
+    const p = this.palette;
+    const lines = [paint('accent', 'LaCLI', p, { bold: true }), paint('dim', 'unlicensed license · zen terminal agent', p), ''];
+    lines.push(paint('fg', 'commands', p, { bold: true }));
+    for (const c of this.commands.filter((x) => !x.hidden)) {
+      lines.push(`  ${paint('accent', `/${c.name}`.padEnd(12), p)} ${paint('dim', c.description, p)}`);
+    }
+    lines.push('');
+    lines.push(paint('fg', 'keys', p, { bold: true }));
+    const keys = [
+      ['enter', 'send'], ['tab / shift-tab', 'complete'], ['↑ ↓', 'history'],
+      ['ctrl+u / ctrl+k', 'cut line'], ['ctrl+l', 'redraw'], ['esc', 'interrupt'],
+      ['ctrl+d / ctrl+c', 'quit (empty line)'], ['ctrl+z', 'suspend'],
+    ];
+    for (const [k, d] of keys) {
+      lines.push(`  ${paint('accent2', k.padEnd(22), p)} ${paint('dim', d, p)}`);
+    }
+    lines.push('');
+    lines.push(paint('dim', `config: ${CONFIG_PATH}`, p));
+    this.renderer.append(lines);
+  }
+
+  async cmdModel(args) {
+    const p = this.palette;
+    if (!args) {
+      const models = await this.cfg.listModels();
+      const lines = [paint('fg', `models (${this.cfg.provider}):`, p, { bold: true })];
+      for (const m of models) {
+        const cur = m.id === this.cfg.modelId ? paint('accent', '●', p) : ' ';
+        lines.push(` ${cur} ${m.id}${m.label && m.label !== m.id ? paint('dim', ` — ${m.label}`, p) : ''}`);
+      }
+      lines.push(paint('dim', 'switch with: /model <id>', p));
+      this.renderer.append(lines);
+      return;
+    }
+    this.cfg.setModel(args);
+    this.renderer.appendText(paint('accent2', `  model → ${args}`, p));
+    this.updateStatus();
+  }
+
+  async cmdProvider(args) {
+    const p = this.palette;
+    if (!args) {
+      const lines = [paint('fg', 'providers:', p, { bold: true })];
+      for (const [id, def] of Object.entries(PROVIDERS)) {
+        const cur = id === this.cfg.provider ? paint('accent', '●', p) : ' ';
+        const keyOk = def.apiKeyEnv?.length === 0 || def.apiKeyEnv?.some((e) => process.env[e]) || true;
+        lines.push(` ${cur} ${id.padEnd(12)} ${paint('dim', def.name + (keyOk ? '' : ' (no key)'), p)}`);
+      }
+      lines.push(paint('dim', 'switch with: /provider <name>', p));
+      this.renderer.append(lines);
+      return;
+    }
+    try {
+      this.cfg.setProvider(args);
+      this.renderer.appendText(paint('accent2', `  provider → ${args} · model → ${this.cfg.modelId}`, p));
+    } catch (err) {
+      this.renderer.appendText(paint('err', `  ${err.message}`, p));
+    }
+    this.updateStatus();
+  }
+
+  cmdClear() {
+    this.messages = [];
+    this.transcriptLog = [];
+    this.renderer.clearTranscript();
+  }
+
+  cmdZen() {
+    this.cfg.setZen(!this.cfg.zen);
+    this.renderer.appendText(paint('dim', this.cfg.zen ? '  zen on' : '  zen off', this.palette));
+    this.updateStatus();
+    this.refreshPrompt();
+  }
+
+  cmdTheme(args) {
+    const mode = (args || 'auto').toLowerCase();
+    if (mode === 'auto') {
+      this.themeOverride = null;
+      const detected = detectTheme();
+      this.renderer.setTheme(detected);
+      this.themeMode = detected;
+      this.renderer.appendText(paint('dim', `  theme → auto (${detected})`, this.palette));
+    } else if (mode === 'dark' || mode === 'light') {
+      this.themeOverride = mode;
+      this.renderer.setTheme(mode);
+      this.themeMode = mode;
+      this.renderer.appendText(paint('dim', `  theme → ${mode} (forced)`, this.palette));
+    } else {
+      this.renderer.appendText(paint('err', '  usage: /theme auto|dark|light', this.palette));
+    }
+    this.updateStatus();
+  }
+
+  async cmdCompact() {
+    if (this.messages.length < 4) {
+      this.renderer.appendText(paint('dim', '  nothing to compact', this.palette));
+      return;
+    }
+    this.renderer.appendText(paint('dim', '  compacting…', this.palette));
+    const keep = this.messages.slice(-6);
+    const old = this.messages.slice(0, -6);
+    const summaryReq = [
+      { role: 'system', content: 'Summarize the conversation so far in under 200 words, preserving decisions, file paths, and code context. Output only the summary.' },
+      ...old,
+    ];
+    try {
+      let summary = '';
+      for await (const ev of chatStream(this.cfg, { messages: summaryReq, signal: this.abort?.signal })) {
+        if (ev.type === 'text') summary += ev.text;
+      }
+      this.messages = [{ role: 'user', content: `[Conversation summary]\n${summary}` }, ...keep];
+      this.renderer.appendText(paint('accent2', `  compacted ${old.length} messages → summary`, this.palette));
+    } catch (err) {
+      this.renderer.appendText(paint('err', `  compact failed: ${err.message}`, this.palette));
+    }
+  }
+
+  cmdSave(args) {
+    const p = this.palette;
+    const file = args || join(homedir(), `lacli-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.md`);
+    const md = this.transcriptLog
+      .map((e) => `## ${e.role}\n\n${e.text}\n`)
+      .join('\n');
+    try {
+      writeFileSync(file, `# LaCLI session ${this.sessionId}\n\n${md}`, 'utf8');
+      this.renderer.appendText(paint('accent2', `  saved → ${file}`, p));
+    } catch (err) {
+      this.renderer.appendText(paint('err', `  save failed: ${err.message}`, p));
+    }
+  }
+
+  cmdApprove() {
+    this.cfg.setAutoApprove(!this.cfg.autoApprove);
+    this.renderer.appendText(paint('dim', this.cfg.autoApprove ? '  auto-approve ON' : '  auto-approve off', this.palette));
+  }
+
+  cmdCwd() {
+    this.renderer.appendText(paint('dim', `  ${this.cwd}`, this.palette));
+  }
+
+  // --- session persistence -----------------------------------------------------------
+
+  sessionFile() {
+    return join(SESSIONS_DIR, `${this.sessionId}.json`);
+  }
+
+  saveSession() {
+    try {
+      mkdirSync(SESSIONS_DIR, { recursive: true });
+      writeFileSync(this.sessionFile(), JSON.stringify({
+        id: this.sessionId,
+        cwd: this.cwd,
+        messages: this.messages,
+        transcript: this.transcriptLog,
+        usage: this.usage,
+        updated: new Date().toISOString(),
+      }), 'utf8');
+    } catch { /* best effort */ }
+  }
+
+  loadSession() {
+    // Resume most recent session if started with --resume and it matches cwd.
+    if (!this.opts.resume) return;
+    try {
+      const files = readdirSync(SESSIONS_DIR)
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => ({ f, t: readFileSync(join(SESSIONS_DIR, f), 'utf8') }))
+        .sort((a, b) => (JSON.parse(b.t).updated || '').localeCompare(JSON.parse(a.t).updated || ''));
+      for (const { f, t } of files) {
+        const data = JSON.parse(t);
+        if (data.cwd === this.cwd && data.messages?.length) {
+          this.sessionId = data.id;
+          this.messages = data.messages;
+          this.transcriptLog = data.transcript || [];
+          this.usage = data.usage || { prompt: 0, completion: 0 };
+          for (const e of this.transcriptLog) {
+            if (e.role === 'user') this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${e.text}`]);
+            else if (e.role === 'assistant') this.renderer.append(renderMarkdown(e.text, this.palette));
+          }
+          this.renderer.appendText(paint('dim', `— resumed session ${data.id.slice(0, 8)} —`, this.palette));
+          break;
+        }
+      }
+    } catch { /* no sessions */ }
+  }
+
+  quit() {
+    this.saveSession();
+    this.stop();
+  }
+}
+
+export async function startApp(argv) {
+  const opts = {};
+  let theme = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--resume' || a === '-r') opts.resume = true;
+    else if (a === '--theme') theme = argv[++i];
+    else if (a === '--help' || a === '-h') {
+      process.stdout.write('lacli — zen terminal coding agent\n\nusage: lacli [prompt] [--resume] [--theme dark|light]\n');
+      process.exit(0);
+    }
+    else if (!a.startsWith('-')) opts.initialPrompt = a;
+  }
+  const app = new App({ ...opts, theme });
+  await app.start();
+}

@@ -1,0 +1,209 @@
+// ---------------------------------------------------------------------------
+// Minimal streaming chat client for OpenAI-compatible and Anthropic APIs.
+// Emits deltas through an async iterator; supports tool calls and aborts.
+// ---------------------------------------------------------------------------
+
+export class LLMError extends Error {
+  constructor(message, { status, body } = {}) {
+    super(message);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function* sseLines(res) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (line.startsWith('data:')) yield line.slice(5).trim();
+    }
+  }
+}
+
+async function readError(res) {
+  let body = '';
+  try { body = (await res.text()).slice(0, 500); } catch { /* ignore */ }
+  return body;
+}
+
+// --- OpenAI-compatible ------------------------------------------------------
+
+async function* streamOpenAI(cfg, { messages, tools, signal }) {
+  const def = cfg.providerDef;
+  const body = {
+    model: cfg.modelId,
+    messages,
+    stream: true,
+    stream_options: { include_usage: true },
+  };
+  if (tools?.length) {
+    body.tools = tools.map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description, parameters: t.parameters },
+    }));
+  }
+
+  const res = await fetch(`${def.baseURL}/chat/completions`, {
+    method: 'POST',
+    signal,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    throw new LLMError(`HTTP ${res.status}: ${await readError(res)}`, { status: res.status });
+  }
+
+  // Accumulators for tool-call assembly across deltas.
+  const toolCalls = new Map(); // index -> {id,name,args}
+  let usage = null;
+
+  for await (const data of sseLines(res)) {
+    if (data === '[DONE]') break;
+    let json;
+    try { json = JSON.parse(data); } catch { continue; }
+    if (json.error) throw new LLMError(json.error.message || 'provider error');
+    if (json.usage) usage = json.usage;
+    const delta = json.choices?.[0]?.delta;
+    if (!delta) continue;
+    if (typeof delta.content === 'string' && delta.content.length) {
+      yield { type: 'text', text: delta.content };
+    }
+    for (const tc of delta.tool_calls || []) {
+      const slot = toolCalls.get(tc.index) || { id: '', name: '', args: '' };
+      if (tc.id) slot.id = tc.id;
+      if (tc.function?.name) slot.name += tc.function.name;
+      if (tc.function?.arguments) slot.args += tc.function.arguments;
+      toolCalls.set(tc.index, slot);
+    }
+  }
+
+  if (toolCalls.size) {
+    yield {
+      type: 'tool_calls',
+      tool_calls: [...toolCalls.values()].map((t) => ({
+        id: t.id,
+        type: 'function',
+        function: { name: t.name, arguments: t.args || '{}' },
+      })),
+    };
+  }
+  if (usage) yield { type: 'usage', usage };
+}
+
+// --- Anthropic --------------------------------------------------------------
+
+async function* streamAnthropic(cfg, { messages, tools, signal }) {
+  const def = cfg.providerDef;
+  const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+  const rest = messages.filter((m) => m.role !== 'system');
+
+  // Convert OpenAI-shaped messages to Anthropic shape.
+  const anthropicMessages = [];
+  for (const m of rest) {
+    if (m.role === 'assistant' && m.tool_calls) {
+      const content = [];
+      if (m.content) content.push({ type: 'text', text: m.content });
+      for (const tc of m.tool_calls) {
+        content.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input: JSON.parse(tc.function.arguments || '{}') });
+      }
+      anthropicMessages.push({ role: 'assistant', content });
+    } else if (m.role === 'tool') {
+      anthropicMessages.push({
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: m.tool_call_id, content: m.content }],
+      });
+    } else {
+      anthropicMessages.push({ role: m.role, content: m.content });
+    }
+  }
+
+  const body = {
+    model: cfg.modelId,
+    max_tokens: 8192,
+    stream: true,
+    messages: anthropicMessages,
+  };
+  if (system) body.system = system;
+  if (tools?.length) {
+    body.tools = tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }));
+  }
+
+  const res = await fetch(`${def.baseURL}/messages`, {
+    method: 'POST',
+    signal,
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': cfg.apiKey || '',
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    throw new LLMError(`HTTP ${res.status}: ${await readError(res)}`, { status: res.status });
+  }
+
+  let currentTool = null;
+  for await (const data of sseLines(res)) {
+    if (!data) continue;
+    let json;
+    try { json = JSON.parse(data); } catch { continue; }
+    if (json.type === 'error') throw new LLMError(json.error?.message || 'anthropic error');
+    if (json.type === 'content_block_start' && json.content_block?.type === 'tool_use') {
+      currentTool = { id: json.content_block.id, name: json.content_block.name, args: '' };
+    } else if (json.type === 'content_block_delta') {
+      const d = json.delta;
+      if (d?.type === 'text_delta' && d.text) yield { type: 'text', text: d.text };
+      if (d?.type === 'input_json_delta' && currentTool) currentTool.args += d.partial_json || '';
+    } else if (json.type === 'content_block_stop' && currentTool) {
+      yield {
+        type: 'tool_call',
+        tool_call: {
+          id: currentTool.id,
+          type: 'function',
+          function: { name: currentTool.name, arguments: currentTool.args || '{}' },
+        },
+      };
+      currentTool = null;
+    } else if (json.type === 'message_delta' && json.usage) {
+      yield { type: 'usage', usage: { output_tokens: json.usage.output_tokens } };
+    }
+  }
+}
+
+// --- Public API ---------------------------------------------------------------
+
+/**
+ * Stream one completion. Yields {type:'text'|'tool_calls'|'tool_call'|'usage'}.
+ * Returns nothing; collect tool_calls from the yielded events.
+ */
+export async function* chatStream(cfg, { messages, tools, signal }) {
+  const kind = cfg.providerDef.kind;
+  if (kind === 'anthropic') {
+    yield* streamAnthropic(cfg, { messages, tools, signal });
+  } else {
+    yield* streamOpenAI(cfg, { messages, tools, signal });
+  }
+}
+
+/** Normalize Anthropic-style single tool_call events into an array. */
+export function collectToolCalls(events) {
+  const calls = [];
+  for (const e of events) {
+    if (e.type === 'tool_calls') calls.push(...e.tool_calls);
+    if (e.type === 'tool_call') calls.push(e.tool_call);
+  }
+  return calls;
+}

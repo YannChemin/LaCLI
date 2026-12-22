@@ -1,0 +1,126 @@
+# LaCLI
+
+> A zen terminal agent. No banner, no logo, no noise — just you and the work.
+
+LaCLI is a minimalistic, zero-dependency CLI agent in the spirit of Mistral
+Vibe / Claude Code, rebuilt for calm: it opens straight to a prompt, adapts
+seamlessly to your running GNOME theme (dark or light, live), and stays out
+of the way.
+
+```
+❯
+```
+
+That's the whole interface.
+
+## Features
+
+- **Zen by default** — no startup banner, no version lines, no mascot. One
+  prompt, one status line, a transcript.
+- **GNOME theme adaptation** — reads `org.gnome.desktop.interface`
+  (`color-scheme`, `gtk-theme`) and watches for changes with `gsettings
+  monitor`. Switch your desktop between dark and light and LaCLI repaints
+  instantly in truecolor. Force with `/theme dark|light|auto`.
+- **Slash commands & shortcuts** — everything is reachable from the keyboard.
+- **Agentic tools** — read, write, edit, bash, glob, grep, with an approval
+  gate you can toggle off (`/approve`).
+- **Providers** — Blablador by default; switch to Ollama, OpenAI, Anthropic or
+  Mistral at any time with `/provider`.
+- **Zero dependencies** — plain Node.js ≥ 18, raw-mode terminal, ANSI
+  truecolor. Nothing to install but the binary.
+- **Sessions** — conversations persist under
+  `~/.local/share/lacli/sessions/`; resume with `lacli --resume`.
+
+## Install
+
+```sh
+git clone https://github.com/YannChemin/LaCLI.git
+cd LaCLI
+npm link        # or: node bin/lacli.js
+```
+
+No `npm install` needed — there are no dependencies.
+
+## Usage
+
+```sh
+lacli                      # start a session
+lacli --resume             # pick up the last session
+lacli "explain this repo"  # start with an initial prompt
+LACLI_THEME=light lacli    # force a theme for this run
+```
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `/help` | show help |
+| `/model [id]` | show or switch model |
+| `/provider <name>` | switch provider (blablador, ollama, openai, anthropic, mistral) |
+| `/clear` | clear the transcript |
+| `/zen` | toggle zen mode (hide the status line) |
+| `/theme auto\|dark\|light` | force the color theme |
+| `/compact` | summarize and shrink conversation history |
+| `/save` | save transcript to a file |
+| `/approve` | toggle auto-approve of tool actions |
+| `/cwd` | show working directory |
+| `/quit` | exit |
+
+### Keys
+
+| Key | Action |
+|---|---|
+| `enter` | send |
+| `tab` / `shift-tab` | complete commands |
+| `↑` `↓` | history |
+| `ctrl+u` / `ctrl+k` | cut line |
+| `ctrl+l` | redraw |
+| `esc` | interrupt |
+| `ctrl+d` / `ctrl+c` | quit (on empty line) |
+| `ctrl+z` | suspend |
+
+## Providers & keys
+
+The default provider is [Blablador](https://blablador.fz-juelich.de)
+(Jülich). Set your key in the environment or a file:
+
+```sh
+export BLABLADOR_API_KEY=...
+# or
+echo "sk-..." > ~/.blablador_key
+```
+
+Models: `alias-large`, `alias-fast`, `alias-code`, `alias-huge`, `alias-eve`.
+
+Other providers (Ollama, OpenAI, Anthropic, Mistral) are configured through
+`/provider` and the usual environment variables
+(`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MISTRAL_API_KEY`, …).
+
+Config lives in `~/.config/lacli/config.json`.
+
+## Layout
+
+```
+bin/lacli.js      entry point
+src/theme.js      GNOME theme detection + live monitoring
+src/config.js     providers, config persistence, model discovery
+src/llm.js        streaming chat (OpenAI-compatible + Anthropic)
+src/tools.js      agent tools (read/write/edit/bash/glob/grep)
+src/terminal.js   raw-mode terminal, key decoding, line editor
+src/renderer.js   append-only transcript, markdown rendering
+src/commands.js   slash commands
+src/app.js        wiring, agent loop, sessions
+test/             unit tests + pty smoke tests
+```
+
+## Tests
+
+```sh
+node test/core.test.js   # unit tests
+python3 test/smoke.py    # end-to-end pty tests
+```
+
+## License
+
+[Unlicense](LICENSE) — free and unencumbered software released into the
+public domain.

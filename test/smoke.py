@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Smoke test: drive lacli in a real pty, send keys, assert on output."""
+import os
+import pty
+import re
+import select
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin", "lacli.js")
+
+
+def strip_ansi(text):
+    return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b[=>]|\x1b\][^\x07]*\x07", "", text)
+
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm-256color"
+    os.environ["LACLI_THEME"] = "dark"
+    os.execvp("node", ["node", BIN])
+else:
+    import fcntl
+    import struct
+    import termios
+
+    winsize = struct.pack("HHHH", 30, 100, 0, 0)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+
+    output = bytearray()
+
+    def drain(timeout=0.4):
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                output.extend(chunk)
+
+    def send(s, wait=0.5):
+        os.write(fd, s.encode() if isinstance(s, str) else s)
+        drain(wait)
+
+    drain(1.2)              # startup
+    send("hello world")     # typing must appear in the prompt
+    drain(0.5)
+    send("\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f")  # clear (backspaces)
+    drain(0.4)
+    send("/cwd\r")
+    drain(0.6)
+    send("/theme light\r")
+    drain(0.6)
+    send("/help\r")
+    drain(0.8)
+    send("/quit\r")
+    drain(1.0)
+
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+
+    text = output.decode("utf-8", "replace")
+    with open(os.path.join(ROOT, "test", "smoke-raw.txt"), "w") as f:
+        f.write(text)
+    plain = strip_ansi(text)
+
+    print("=== PLAIN (last 2000 chars) ===")
+    print(plain[-2000:])
+    print("=== CHECKS ===")
+    checks = {
+        "typing appears": "hello world" in plain,
+        "cwd shown": ROOT in plain,
+        "theme switch": "light" in plain,
+        "help commands": "/model" in plain and "/provider" in plain,
+        "truecolor fg": "38;2;" in text,
+        "prompt char": "❯" in plain,
+        "no banner": "version" not in plain.lower(),
+        "status line": "blablador" in plain and "alias-large" in plain,
+    }
+    ok = True
+    for name, passed in checks.items():
+        print(("PASS" if passed else "FAIL"), name)
+        if not passed:
+            ok = False
+    sys.exit(0 if ok else 1)
