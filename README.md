@@ -111,7 +111,29 @@ export LACLI_MODEL=your-model-id   # optional, otherwise discovered live
 echo "sk-..." > ~/.lacli_key
 ```
 
-Config lives in `~/.config/lacli/config.json`.
+Config lives in `~/.config/lacli/config.json`. Private or corporate
+endpoints can be declared there as named providers (kept out of the
+package):
+
+```json
+{
+  "provider": "mycorp",
+  "model": "my-model",
+  "providers": {
+    "mycorp": {
+      "name": "MyCorp AI",
+      "kind": "openai",
+      "baseURL": "https://ai.mycorp.example/v1",
+      "apiKeyEnv": ["MYCORP_API_KEY"],
+      "apiKeyFile": ["~/.mycorp_key"],
+      "models": [{ "id": "my-model", "label": "MyCorp model" }],
+      "defaultModel": "my-model"
+    }
+  }
+}
+```
+
+Custom providers appear in `/provider` and `/model` like built-ins.
 
 ## Layout
 

@@ -13,7 +13,7 @@ import { Renderer, renderMarkdown, visibleWidth } from './renderer.js';
 import {
   detectTheme, watchGnomeTheme, themeFor, paint, RESET, BOLD, DIM, ITALIC, fg, bg,
 } from './theme.js';
-import { Config, PROVIDERS, CONFIG_PATH } from './config.js';
+import { Config, CONFIG_PATH } from './config.js';
 import { chatStream, LLMError } from './llm.js';
 import { TOOL_DEFS, runTool } from './tools.js';
 import { buildCommands, slashCompleter } from './commands.js';
@@ -398,7 +398,7 @@ export class App {
     const p = this.palette;
     if (!args) {
       const lines = [paint('fg', 'providers:', p, { bold: true })];
-      for (const [id, def] of Object.entries(PROVIDERS)) {
+      for (const [id, def] of Object.entries(this.cfg.providers)) {
         const cur = id === this.cfg.provider ? paint('accent', '●', p) : ' ';
         const keyOk = def.apiKeyEnv?.length === 0 || def.apiKeyEnv?.some((e) => process.env[e]) || true;
         lines.push(` ${cur} ${id.padEnd(12)} ${paint('dim', def.name + (keyOk ? '' : ' (no key)'), p)}`);

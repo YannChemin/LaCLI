@@ -63,6 +63,23 @@ export const PROVIDERS = {
 
 const DEFAULT_PROVIDER = 'ollama';
 
+/**
+ * Built-in registry merged with any providers the user defines in their
+ * config file under "providers". This keeps private endpoints (corporate
+ * gateways, research clusters, …) out of the shipped code: users put them
+ * in ~/.config/lacli/config.json instead.
+ */
+export function allProviders(file = {}) {
+  const merged = { ...PROVIDERS };
+  const extra = file.providers;
+  if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+    for (const [id, def] of Object.entries(extra)) {
+      if (def && typeof def === 'object' && def.kind) merged[id] = def;
+    }
+  }
+  return merged;
+}
+
 function resolveApiKey(provider) {
   for (const env of provider.apiKeyEnv || []) {
     if (process.env[env]) return process.env[env];
@@ -80,15 +97,16 @@ function resolveApiKey(provider) {
 export class Config {
   constructor() {
     this.file = loadConfigFile();
+    this.providers = allProviders(this.file);
     this.provider = this.file.provider || DEFAULT_PROVIDER;
-    if (!PROVIDERS[this.provider]) this.provider = DEFAULT_PROVIDER;
+    if (!this.providers[this.provider]) this.provider = DEFAULT_PROVIDER;
     this.model = this.file.model || null;
     this.zen = Boolean(this.file.zen);
     this.autoApprove = Boolean(this.file.autoApprove);
   }
 
   get providerDef() {
-    return PROVIDERS[this.provider];
+    return this.providers[this.provider];
   }
 
   get apiKey() {
@@ -100,9 +118,9 @@ export class Config {
   }
 
   setProvider(id, model) {
-    if (!PROVIDERS[id]) throw new Error(`unknown provider: ${id}`);
+    if (!this.providers[id]) throw new Error(`unknown provider: ${id}`);
     this.provider = id;
-    this.model = model || PROVIDERS[id].defaultModel || null;
+    this.model = model || this.providers[id].defaultModel || null;
     this.file.provider = id;
     this.file.model = this.model;
     saveConfigFile(this.file);

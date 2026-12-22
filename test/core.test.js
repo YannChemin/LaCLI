@@ -278,3 +278,21 @@ test('config: unknown provider falls back', async () => {
   assert.equal(cfg.providerDef.name.includes('Custom'), true);
   assert.throws(() => cfg.setProvider('nope'));
 });
+
+test('config: user-defined providers merge into the registry', async () => {
+  const { allProviders, PROVIDERS } = await import('../src/config.js');
+  // Built-ins untouched when no user file is given.
+  assert.deepEqual(Object.keys(allProviders()), Object.keys(PROVIDERS));
+  const merged = allProviders({
+    providers: {
+      mycorp: { kind: 'openai', baseURL: 'https://ai.mycorp.example/v1', defaultModel: 'm1' },
+    },
+  });
+  assert.equal(merged.mycorp.defaultModel, 'm1');
+  assert.equal(merged.ollama, PROVIDERS.ollama);
+  // Malformed entries are ignored, not merged.
+  const bad = allProviders({ providers: { x: 'nope', y: { noKind: true }, z: null } });
+  assert.equal('x' in bad, false);
+  assert.equal('y' in bad, false);
+  assert.equal('z' in bad, false);
+});
