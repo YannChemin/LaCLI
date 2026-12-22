@@ -13,7 +13,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin", "lacli.js")
 
 # Isolated config so the run never depends on the developer's own setup.
-CFG_DIR = tempfile.mkdtemp(prefix="lacli-smoke-")
+XDG_ROOT = tempfile.mkdtemp(prefix="lacli-smoke-")
+CFG_DIR = os.path.join(XDG_ROOT, "lacli")
+os.makedirs(CFG_DIR)
 with open(os.path.join(CFG_DIR, "config.json"), "w") as _f:
     json.dump({"provider": "custom", "model": "test-model"}, _f)
 
@@ -26,7 +28,7 @@ pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"] = "xterm-256color"
     os.environ["LACLI_THEME"] = "dark"
-    os.environ["XDG_CONFIG_HOME"] = CFG_DIR
+    os.environ["XDG_CONFIG_HOME"] = XDG_ROOT
     os.execvp("node", ["node", BIN])
 else:
     import fcntl
