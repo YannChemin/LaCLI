@@ -22,6 +22,10 @@ That's the whole interface.
   monitor`. Switch your desktop between dark and light and LaCLI repaints
   instantly in truecolor. Force with `/theme dark|light|auto`.
 - **Slash commands & shortcuts** — everything is reachable from the keyboard.
+- **Copy what you see** — `ctrl+y` sends the last answer to the system
+  clipboard (`wl-copy` / `xclip` / OSC 52); `ctrl+p` releases mouse capture so
+  you can select transcript text natively, then press it again to get wheel
+  scrolling back.
 - **Agentic tools** — read, write, edit, bash, glob, grep, with an approval
   gate you can toggle off (`/approve`).
 - **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
@@ -75,6 +79,8 @@ LACLI_THEME=light lacli    # force a theme for this run
 | `/compact` | summarize and shrink conversation history |
 | `/save` | save transcript to a file |
 | `/approve` | toggle auto-approve of tool actions |
+| `/copy` | copy the last answer to the clipboard |
+| `/mouse [on\|off]` | toggle mouse capture (off = native text selection) |
 | `/cwd` | show working directory |
 | `/quit` | exit |
 
@@ -86,6 +92,8 @@ LACLI_THEME=light lacli    # force a theme for this run
 | `tab` / `shift-tab` | complete commands |
 | `↑` `↓` | history |
 | `ctrl+u` / `ctrl+k` | cut line |
+| `ctrl+y` | copy last answer to clipboard |
+| `ctrl+p` | mouse capture off (select text with the mouse) / back on |
 | `ctrl+l` | redraw |
 | `esc` | interrupt |
 | `ctrl+d` / `ctrl+c` | quit (on empty line) |
@@ -188,6 +196,7 @@ src/llm.js        streaming chat (OpenAI-compatible + Anthropic)
 src/tools.js      agent tools (read/write/edit/bash/glob/grep)
 src/terminal.js   raw-mode terminal, key decoding, line editor
 src/renderer.js   append-only transcript, markdown rendering
+src/clipboard.js  system clipboard (wl-copy/xclip/xsel, OSC 52 fallback)
 src/commands.js   slash commands
 src/app.js        wiring, agent loop, sessions
 scripts/          build-deb.sh (Debian package builder)

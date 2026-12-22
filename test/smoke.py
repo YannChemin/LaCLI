@@ -67,7 +67,10 @@ else:
     send("/theme light\r")
     drain(0.6)
     send("/help\r")
-    drain(0.8)
+    drain(1.2)
+    # scroll up to reveal top of help in the bottom-pinned viewport
+    send("\x1b[5~\x1b[5~\x1b[5~")
+    drain(0.6)
     send("/quit\r")
     drain(1.0)
 
@@ -92,7 +95,7 @@ else:
         "typing appears": "hello world" in plain,
         "cwd shown": ROOT in plain,
         "theme switch": "light" in plain,
-        "help commands": "/model" in plain and "/provider" in plain,
+        "help commands": "/copy" in plain and "copy last answer" in plain,
         "truecolor fg": "38;2;" in text,
         "prompt char": "❯" in plain,
         "no banner": "version" not in plain.lower(),

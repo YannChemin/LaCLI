@@ -50,6 +50,16 @@ export function buildCommands(app) {
       run: () => app.cmdApprove(),
     },
     {
+      name: 'copy',
+      description: 'copy the last answer to the clipboard',
+      run: () => app.cmdCopy(),
+    },
+    {
+      name: 'mouse',
+      description: 'toggle mouse capture (off = native text selection)',
+      run: (args) => app.cmdMouse(args),
+    },
+    {
       name: 'cwd',
       description: 'show working directory',
       run: () => app.cmdCwd(),

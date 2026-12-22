@@ -26,8 +26,18 @@ export class Terminal {
     this._keyHandler = (data) => this._dispatch(data);
     this.stdin.on('data', this._keyHandler);
     process.on('SIGWINCH', this._resizeHandler);
-    // Mouse wheel reporting (SGR extended mode): lets the transcript scroll.
-    this.write(`${ESC}[?1006h${ESC}[?1000h`);
+    // Mouse capture OFF by default so native terminal text selection
+    // (highlight -> Ctrl+Shift+C clipboard in GNOME Terminal) works.
+    // Enable with /mouse on or Ctrl+P for mouse-wheel scrolling.
+    this.mouse = false;
+    this.setMouse(false);
+  }
+
+  setMouse(on) {
+    this.mouse = Boolean(on);
+    // SGR mouse reporting: enables wheel scrolling. When off, native terminal
+    // text selection (highlight -> clipboard) works normally in GNOME Terminal.
+    this.write(this.mouse ? `${ESC}[?1006h${ESC}[?1000h` : `${ESC}[?1006l${ESC}[?1000l`);
   }
 
   exit() {
@@ -37,7 +47,7 @@ export class Terminal {
     try { this.stdin.setRawMode(false); } catch { /* ignore */ }
     this.stdin.pause();
     process.off('SIGWINCH', this._resizeHandler);
-    this.write(`${ESC}[?1006l${ESC}[?1000l`);
+    try { this.write(`${ESC}[?1006l${ESC}[?1000l`); } catch { /* ignore */ }
   }
 
   write(s) { this.stdout.write(s); }

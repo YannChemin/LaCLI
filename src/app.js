@@ -8,15 +8,17 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, append
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
+import { resolve as resolvePath, relative, isAbsolute, sep } from 'node:path';
 import { Terminal, LineEditor } from './terminal.js';
 import { Renderer, renderMarkdown, visibleWidth } from './renderer.js';
 import {
   detectTheme, watchGnomeTheme, paletteFromGnome, paint, RESET, BOLD, DIM, ITALIC, fg, bg,
 } from './theme.js';
-import { Config, CONFIG_PATH } from './config.js';
+import { Config, CONFIG_PATH, anthropicKeySource } from './config.js';
 import { chatStream, LLMError } from './llm.js';
 import { TOOL_DEFS, runTool } from './tools.js';
 import { buildCommands, slashCompleter } from './commands.js';
+import { copyToClipboard } from './clipboard.js';
 
 const SYSTEM_PROMPT = `You are LaCLI, a concise terminal coding agent.
 You help with coding tasks: reading, writing, editing files, running commands, searching code.
@@ -36,6 +38,9 @@ export class App {
     this.themeMode = opts.theme || detectTheme();
     this.palette = paletteFromGnome(this.themeMode);
     this.renderer = new Renderer(this.term, { palette: this.palette });
+    // Default OFF so native GNOME Terminal text selection (highlight -> copy)
+    // works. Turn on with Ctrl+P or /mouse on for mouse-wheel scrolling.
+    this.mouse = false;
     this.editor = new LineEditor({
       history: [],
       onComplete: (value) => this.complete(value),
@@ -97,7 +102,8 @@ export class App {
     const tokens = this.usage.prompt + this.usage.completion;
     const tokenStr = tokens ? ` · ${tokens} tok` : '';
     const approve = this.cfg.autoApprove ? ' · auto-approve' : '';
-    this.renderer.setStatus(`${this.cfg.provider} · ${model} · ${this.themeMode}${tokenStr}${approve}`);
+    const mouse = this.mouse ? '' : ' · select';
+    this.renderer.setStatus(`${this.cfg.provider} · ${model} · ${this.themeMode}${tokenStr}${approve}${mouse}`);
   }
 
   // --- input handling ----------------------------------------------------------
@@ -146,6 +152,8 @@ export class App {
       case 'ctrl-u': this.editor.killToStart(); this.refreshPrompt(); break;
       case 'ctrl-k': this.editor.killLine(); this.refreshPrompt(); break;
       case 'ctrl-g': this.renderer.jumpToBottom(); break;
+      case 'ctrl-y': this.copyLastAnswer(); break;
+      case 'ctrl-p': this.toggleMouse(); break;
       case 'ctrl-l': this.renderer.repaintAll(); break;
       case 'ctrl-c':
         // Double-ctrl-c to quit when the line is empty (aider pattern):
@@ -344,7 +352,7 @@ export class App {
       try { args = JSON.parse(tc.function.arguments || '{}'); } catch { args = {}; }
       const summary = this.toolSummary(name, args);
 
-      const approved = this.cfg.autoApprove || (await this.confirmTool(name, summary));
+      const approved = this.cfg.autoApprove || (await this.confirmTool(name, summary, args));
       if (!approved) {
         this.messages.push({
           role: 'tool', tool_call_id: tc.id,
@@ -376,12 +384,23 @@ export class App {
     }
   }
 
-  async confirmTool(name, summary) {
-    // Read-only inspection is safe by default; mutating/exec tools still ask.
-    const READ_ONLY = new Set(['read', 'glob', 'grep']);
-    if (READ_ONLY.has(name)) return true;
+  _isWithinCwd(targetPath) {
+    try {
+      const root = resolvePath(this.cwd);
+      const target = resolvePath(this.cwd, String(targetPath || ''));
+      const rel = relative(root, target);
+      return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel));
+    } catch {
+      return false;
+    }
+  }
+
+  async confirmTool(name, summary, args = {}) {
+    // Auto-accept: reads everywhere; writes/edits only inside the launch folder.
+    if (name === 'read' || name === 'glob' || name === 'grep') return true;
+    if ((name === 'write' || name === 'edit') && this._isWithinCwd(args.path)) return true;
     // Simple y/N confirmation: temporarily take over the key listener.
-    return new Promise((resolve) => {
+    return new Promise((resolveConfirm) => {
       const p = this.palette;
       this.renderer.append([
         `${paint('warn', '  ? ', p, { bold: true })} allow ${paint('fg', summary, p)}? ${paint('dim', '[y/N]', p)}`,
@@ -393,7 +412,7 @@ export class App {
           || ev.key === 'escape' || ev.key === 'enter' || ev.key === 'ctrl-c';
         if (yes || no) {
           this.term._listener = prev;
-          resolve(yes);
+          resolveConfirm(yes);
         }
       };
     });
@@ -427,6 +446,7 @@ export class App {
       ['enter', 'send'], ['alt+enter / ctrl+j', 'newline in prompt'],
       ['tab / shift-tab', 'complete'], ['↑ ↓', 'history'],
       ['pgup / pgdn · wheel', 'scroll transcript'], ['ctrl+g', 'jump to bottom'],
+      ['ctrl+y', 'copy last answer'], ['ctrl+p', 'toggle mouse (text select)'],
       ['ctrl+u / ctrl+k', 'cut line'], ['ctrl+l', 'redraw'], ['esc', 'interrupt run'],
       ['ctrl+c (×2) / ctrl+d', 'quit (empty line)'], ['ctrl+z', 'suspend'],
     ];
@@ -440,6 +460,7 @@ export class App {
 
   async cmdModel(args) {
     const p = this.palette;
+    args = (args || '').trim();
     if (!args) {
       // Combined catalog: every provider (built-in + user-defined), with
       // openai-compatible servers without a static list auto-detected live.
@@ -471,18 +492,42 @@ export class App {
       return;
     }
 
-    // Resolve the id across providers; switch provider when it belongs to
-    // another one. Unknown ids are only accepted for providers with dynamic
-    // discovery (their static list may be stale or the server offline).
-    const catalog = await this.cfg.listAllModels();
-    const matches = catalog.filter((m) => m.id === args);
-    const current = matches.find((m) => m.provider === this.cfg.provider);
-    const target = current || matches[0];
-    if (!target && this.cfg.providerDef.models?.length) {
-      this.renderer.appendText(paint('err', `  unknown model: ${args} — see /model`, p));
+    // Accept "/model <id>" or "/model <provider> <id>" (explicit, no ambiguity).
+    const parts = args.split(/\s+/);
+    if (parts.length >= 2 && this.cfg.providers[parts[0]]) {
+      const pid = parts[0];
+      const modelId = parts.slice(1).join(' ');
+      const wasProvider = this.cfg.provider;
+      if (pid !== wasProvider) this.cfg.setProvider(pid, modelId);
+      else this.cfg.setModel(modelId);
+      const note = pid !== wasProvider ? paint('dim', ` (provider → ${pid})`, p) : '';
+      this.renderer.appendText(paint('accent2', `  model → ${modelId}${note}`, p));
+      this.updateStatus();
       return;
     }
-    const pid = target ? target.provider : this.cfg.provider;
+
+    // Resolve the id across providers; prefer current provider.
+    const catalog = await this.cfg.listAllModels();
+    let matches = catalog.filter((m) => m.id === args);
+    if (!matches.length) {
+      // Scan static defs directly (robust when catalog missed it).
+      for (const [pid, def] of Object.entries(this.cfg.providers)) {
+        if ((def.models || []).some((m) => (m.id || m) === args)) matches.push({ id: args, provider: pid });
+      }
+    }
+    const current = matches.find((m) => m.provider === this.cfg.provider);
+    const target = current || matches[0];
+
+    // If not in any known list, keep it on the current provider (lets private
+    // provider/model ids work even when offline / not listed).
+    if (!target) {
+      this.cfg.setModel(args);
+      this.renderer.appendText(paint('accent2', `  model → ${args}`, p));
+      this.updateStatus();
+      return;
+    }
+
+    const pid = target.provider;
     const wasProvider = this.cfg.provider;
     if (pid !== wasProvider) this.cfg.setProvider(pid, args);
     else this.cfg.setModel(args);
@@ -497,8 +542,15 @@ export class App {
       const lines = [paint('fg', 'providers:', p, { bold: true })];
       for (const [id, def] of Object.entries(this.cfg.providers)) {
         const cur = id === this.cfg.provider ? paint('accent', '●', p) : ' ';
-        const keyOk = def.apiKeyEnv?.length === 0 || def.apiKeyEnv?.some((e) => process.env[e]) || true;
-        lines.push(` ${cur} ${id.padEnd(12)} ${paint('dim', def.name + (keyOk ? '' : ' (no key)'), p)}`);
+        let note = '';
+        if (id === 'anthropic') {
+          const src = anthropicKeySource();
+          note = src ? ` (key: ${src})` : ' (no API key — set ANTHROPIC_API_KEY)';
+        } else if ((def.apiKeyEnv || []).length > 0 && !(def.apiKeyEnv || []).some((e) => process.env[e])) {
+          // May still be resolvable from files/opencode auth; only warn for env-only providers.
+          if (id !== 'ollama') note = ' (no env key)';
+        }
+        lines.push(` ${cur} ${id.padEnd(12)} ${paint('dim', def.name + note, p)}`);
       }
       lines.push(paint('dim', 'switch with: /provider <name>', p));
       this.renderer.append(lines);
@@ -558,6 +610,44 @@ export class App {
       this.renderer.appendText(paint('err', '  usage: /theme auto|dark|light', this.palette));
     }
     this.updateStatus();
+  }
+
+  toggleMouse() {
+    this.mouse = !this.mouse;
+    this.term.setMouse(this.mouse);
+    this.updateStatus();
+    const msg = this.mouse
+      ? '  mouse capture on (wheel scroll) — Ctrl+P to select/copy text'
+      : '  mouse capture off — select text normally, then Ctrl+Shift+C to copy; Ctrl+P to re-enable scroll';
+    this.renderer.appendText(paint('dim', msg, this.palette));
+  }
+
+  copyLastAnswer() {
+    // Copy the last assistant message to the system clipboard.
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m.role === 'assistant' && typeof m.content === 'string' && m.content.trim()) {
+        const res = copyToClipboard(m.content);
+        if (res.ok) {
+          this.renderer.appendText(paint('dim', `  copied last answer to clipboard (${res.via})`, this.palette));
+        } else {
+          this.renderer.appendText(paint('err', '  could not copy to clipboard (install wl-copy/xclip/xsel)', this.palette));
+        }
+        return;
+      }
+    }
+    this.renderer.appendText(paint('dim', '  nothing to copy yet', this.palette));
+  }
+
+  async cmdCopy() {
+    this.copyLastAnswer();
+  }
+
+  async cmdMouse(args) {
+    const a = (args || '').trim().toLowerCase();
+    if (a === 'on') this.mouse = false; // toggleMouse will flip
+    else if (a === 'off') this.mouse = true;
+    this.toggleMouse();
   }
 
   async cmdCompact() {

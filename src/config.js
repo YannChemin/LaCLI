@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { loadConfigFile, saveConfigFile, CONFIG_PATH } from './theme.js';
 
 // ---------------------------------------------------------------------------
@@ -81,7 +83,11 @@ export function allProviders(file = {}) {
   return merged;
 }
 
-function resolveApiKey(provider) {
+function readJson(p) {
+  try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; }
+}
+
+function resolveApiKey(provider, providerId) {
   for (const env of provider.apiKeyEnv || []) {
     if (process.env[env]) return process.env[env];
   }
@@ -92,6 +98,42 @@ function resolveApiKey(provider) {
       if (key) return key;
     } catch { /* ignore */ }
   }
+  // Fallback: pick up keys configured in other local tools (no secrets baked in).
+  // OpenCode stores provider auth in ~/.local/share/opencode/auth.json
+  const opencodeAuth = readJson(join(homedir(), '.local', 'share', 'opencode', 'auth.json'));
+  if (opencodeAuth && providerId && opencodeAuth[providerId]) {
+    const entry = opencodeAuth[providerId];
+    if (typeof entry === 'string' && entry.trim()) return entry.trim();
+    if (entry && typeof entry === 'object') {
+      if (typeof entry.key === 'string' && entry.key.trim()) return entry.key.trim();
+      if (typeof entry.token === 'string' && entry.token.trim()) return entry.token.trim();
+      if (typeof entry.apiKey === 'string' && entry.apiKey.trim()) return entry.apiKey.trim();
+    }
+  }
+  // Anthropic: also accept ANTHROPIC_API_KEY file-style common locations
+  if (providerId === 'anthropic') {
+    for (const p of [
+      join(homedir(), '.anthropic', 'api_key'),
+      join(homedir(), '.config', 'anthropic', 'api_key'),
+    ]) {
+      try { const k = readFileSync(p, 'utf8').trim(); if (k) return k; } catch { /* ignore */ }
+    }
+  }
+  return null;
+}
+
+export function anthropicKeySource() {
+  for (const env of (PROVIDERS.anthropic.apiKeyEnv || [])) {
+    if (process.env[env]) return `$${env}`;
+  }
+  const opencodeAuth = readJson(join(homedir(), '.local', 'share', 'opencode', 'auth.json'));
+  const a = opencodeAuth?.anthropic;
+  if (a && ((typeof a === 'string' && a.trim()) || a.key || a.token || a.apiKey)) {
+    return 'opencode auth (~/.local/share/opencode/auth.json)';
+  }
+  // Claude Code OAuth exists but is not a plain API key LaCLI can use directly.
+  const cc = readJson(join(homedir(), '.claude', '.credentials.json'));
+  if (cc?.claudeAiOauth?.accessToken) return 'claude-code-oauth (not an API key)';
   return null;
 }
 
@@ -111,7 +153,7 @@ export class Config {
   }
 
   get apiKey() {
-    return resolveApiKey(this.providerDef);
+    return resolveApiKey(this.providerDef, this.provider);
   }
 
   get modelId() {
@@ -151,7 +193,7 @@ export class Config {
     const def = this.providers[providerId];
     if (!def) return [];
     if (def.kind === 'openai' && (!def.models || def.models.length === 0)) {
-      const key = resolveApiKey(def);
+      const key = resolveApiKey(def, providerId);
       try {
         const res = await fetch(`${def.baseURL}/models`, {
           headers: key ? { Authorization: `Bearer ${key}` } : {},
