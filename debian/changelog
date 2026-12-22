@@ -1,3 +1,18 @@
+lacli (0.2.1) unstable; urgency=medium
+
+  * Mouse capture OFF by default so native GNOME text selection
+    (highlight -> Ctrl+Shift+C copy) works; Ctrl+P or /mouse on enables
+    wheel scrolling. Ctrl+Y / /copy copies the last answer to clipboard.
+  * /model: accept "/model <provider> <id>" and keep unknown ids on the
+    current provider (fixes private alias models like alias-code); still
+    resolves across providers when the id is known.
+  * Auto-approve read/glob/grep everywhere and write/edit inside the
+    folder LaCLI was started from; bash and writes outside cwd still ask.
+  * Anthropic: auto-detect API key from OpenCode auth; show key source in
+    /provider (Claude Code OAuth is detected but not misused as an API key).
+
+ -- Yann Chemin <yann.chemin@example.com>  Mon, 21 Dec 2026 09:30:00 +0000
+
 lacli (0.2.0) unstable; urgency=medium
 
   * Pin the input prompt to the bottom of the screen (status line last,
