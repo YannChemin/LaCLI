@@ -271,6 +271,19 @@ test('tools: bash runs and reports exit codes', async () => {
   }
 });
 
+test('config: listAllModels merges providers and tags each model', async () => {
+  const { Config } = await import('../src/config.js');
+  const cfg = new Config();
+  // Controlled registry: one static provider, one dynamic provider whose
+  // live discovery fails fast (connection refused) and contributes nothing.
+  cfg.providers = {
+    static1: { kind: 'openai', baseURL: 'http://127.0.0.1:1/v1', models: [{ id: 'm1', label: 'M1' }] },
+    dynamic1: { kind: 'openai', baseURL: 'http://127.0.0.1:1/v1', models: [] },
+  };
+  const all = await cfg.listAllModels();
+  assert.deepEqual(all, [{ id: 'm1', label: 'M1', provider: 'static1' }]);
+});
+
 test('config: unknown provider falls back', async () => {
   const { Config } = await import('../src/config.js');
   const cfg = new Config();

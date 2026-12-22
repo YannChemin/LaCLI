@@ -67,7 +67,7 @@ LACLI_THEME=light lacli    # force a theme for this run
 | Command | What it does |
 |---|---|
 | `/help` | show help |
-| `/model [id]` | show or switch model |
+| `/model [id]` | list all models (all providers, local servers auto-detected) or switch  [/model <id>] |
 | `/provider <name>` | switch provider (ollama, openai, anthropic, mistral, custom) |
 | `/clear` | clear the transcript |
 | `/zen` | toggle zen mode (hide the status line) |

@@ -144,13 +144,16 @@ export class Config {
     saveConfigFile(this.file);
   }
 
-  /** List models: static registry + live discovery for openai-compatible. */
-  async listModels() {
-    const def = this.providerDef;
+  /** List models of one provider: static registry + live discovery for
+   *  openai-compatible providers without a static list (e.g. local ollama). */
+  async listModels(providerId = this.provider) {
+    const def = this.providers[providerId];
+    if (!def) return [];
     if (def.kind === 'openai' && (!def.models || def.models.length === 0)) {
+      const key = resolveApiKey(def);
       try {
         const res = await fetch(`${def.baseURL}/models`, {
-          headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {},
+          headers: key ? { Authorization: `Bearer ${key}` } : {},
           signal: AbortSignal.timeout(3000),
         });
         if (res.ok) {
@@ -162,6 +165,22 @@ export class Config {
       return [];
     }
     return def.models || [];
+  }
+
+  /**
+   * Combined catalog across every provider (built-in + user-defined),
+   * each entry tagged with its provider. Unreachable/offline providers
+   * simply contribute nothing. Adding a manual provider never hides the
+   * auto-detected local ones.
+   */
+  async listAllModels() {
+    const groups = await Promise.all(
+      Object.keys(this.providers).map(async (pid) => {
+        const models = await this.listModels(pid);
+        return models.map((m) => ({ ...m, provider: pid }));
+      }),
+    );
+    return groups.flat();
   }
 }
 

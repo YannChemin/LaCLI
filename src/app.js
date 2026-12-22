@@ -379,18 +379,53 @@ export class App {
   async cmdModel(args) {
     const p = this.palette;
     if (!args) {
-      const models = await this.cfg.listModels();
-      const lines = [paint('fg', `models (${this.cfg.provider}):`, p, { bold: true })];
-      for (const m of models) {
-        const cur = m.id === this.cfg.modelId ? paint('accent', '●', p) : ' ';
-        lines.push(` ${cur} ${m.id}${m.label && m.label !== m.id ? paint('dim', ` — ${m.label}`, p) : ''}`);
+      // Combined catalog: every provider (built-in + user-defined), with
+      // openai-compatible servers without a static list auto-detected live.
+      const catalog = await this.cfg.listAllModels();
+      const lines = [paint('fg', 'models:', p, { bold: true })];
+      const byProvider = new Map();
+      for (const m of catalog) {
+        if (!byProvider.has(m.provider)) byProvider.set(m.provider, []);
+        byProvider.get(m.provider).push(m);
+      }
+      for (const [pid, models] of byProvider) {
+        const def = this.cfg.providers[pid];
+        const auto = (!def.models || def.models.length === 0)
+          ? paint('dim', ' (auto-detected)', p) : '';
+        const cur = pid === this.cfg.provider
+          ? paint('accent', '●', p) : paint('dim', ' ', p);
+        lines.push(` ${cur} ${paint('accent2', pid, p)}${auto}`);
+        for (const m of models) {
+          const on = (pid === this.cfg.provider && m.id === this.cfg.modelId)
+            ? paint('accent', '●', p) : ' ';
+          lines.push(`   ${on} ${m.id}${m.label && m.label !== m.id ? paint('dim', ` — ${m.label}`, p) : ''}`);
+        }
+      }
+      if (!byProvider.size) {
+        lines.push(paint('dim', '  (none — check /provider, keys, and local servers)', p));
       }
       lines.push(paint('dim', 'switch with: /model <id>', p));
       this.renderer.append(lines);
       return;
     }
-    this.cfg.setModel(args);
-    this.renderer.appendText(paint('accent2', `  model → ${args}`, p));
+
+    // Resolve the id across providers; switch provider when it belongs to
+    // another one. Unknown ids are only accepted for providers with dynamic
+    // discovery (their static list may be stale or the server offline).
+    const catalog = await this.cfg.listAllModels();
+    const matches = catalog.filter((m) => m.id === args);
+    const current = matches.find((m) => m.provider === this.cfg.provider);
+    const target = current || matches[0];
+    if (!target && this.cfg.providerDef.models?.length) {
+      this.renderer.appendText(paint('err', `  unknown model: ${args} — see /model`, p));
+      return;
+    }
+    const pid = target ? target.provider : this.cfg.provider;
+    const wasProvider = this.cfg.provider;
+    if (pid !== wasProvider) this.cfg.setProvider(pid, args);
+    else this.cfg.setModel(args);
+    const note = pid !== wasProvider ? paint('dim', ` (provider → ${pid})`, p) : '';
+    this.renderer.appendText(paint('accent2', `  model → ${args}${note}`, p));
     this.updateStatus();
   }
 

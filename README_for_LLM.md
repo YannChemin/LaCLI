@@ -132,10 +132,16 @@ feeds `t._dispatch` directly — no pty needed).
   map) is what `/provider` lists — never iterate the raw `PROVIDERS`
   export in app code. Do not add personal/corporate provider entries
   (e.g. Blablador) to `src/config.js`; the .deb is published as-is.
-- To add a provider: add an entry to `PROVIDERS`. To add a model to a
-  provider with dynamic listing, note that `Config.listModels()` hits
-  `<baseURL>/models` for openai-kind providers and falls back to the static
-  list on failure.
+- To add a built-in provider: add an entry to `PROVIDERS`. Model listing:
+  `Config.listModels(pid)` hits `<baseURL>/models` for openai-kind
+  providers with an empty static list (live auto-detection, e.g. ollama)
+  and falls back to nothing on failure; `Config.listAllModels()` merges
+  every provider's models in parallel, each tagged with its provider —
+  that is what `/model` shows (grouped, auto-detected providers marked).
+  `/model <id>` resolves the id across the whole catalog and switches
+  provider when the model belongs to another one; unknown ids are only
+  accepted for dynamically-discovered providers. Adding a manual provider
+  must never hide auto-detected local ones — keep it that way.
 - Wire format: `chatStream()` in `src/llm.js` sends
   `{messages, stream:true, stream_options:{include_usage:true}, tools}` for
   openai-kind. Verified working against OpenAI-compatible gateways
