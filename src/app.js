@@ -526,6 +526,15 @@ export class App {
     this.refreshPrompt();
   }
 
+  _themeDetails(p) {
+    const parts = [];
+    if (p.gtkTheme) parts.push(p.gtkTheme);
+    if (p.accentName) parts.push(`accent ${p.accentName}`);
+    if (p.monospaceFont) parts.push(p.monospaceFont);
+    parts.push(`fg ${p.fg}  accent ${p.accent}  bg ${p.bg}`);
+    return parts.join(' · ');
+  }
+
   cmdTheme(args) {
     const mode = (args || 'auto').toLowerCase();
     if (mode === 'auto') {
@@ -535,16 +544,16 @@ export class App {
       this.palette = paletteFromGnome(detected);
       this.renderer.setTheme(detected);
       this.renderer.p = this.palette;
-      const name = this.palette.gtkTheme ? ` · ${this.palette.gtkTheme}` : '';
-      this.renderer.appendText(paint('dim', `  theme → auto (${detected}${name})`, this.palette));
+      this.renderer.appendText(paint('dim', `  theme → auto (${detected})`, this.palette));
+      this.renderer.appendText(paint('dim', `  ${this._themeDetails(this.palette)}`, this.palette));
     } else if (mode === 'dark' || mode === 'light') {
       this.themeOverride = mode;
       this.themeMode = mode;
       this.palette = paletteFromGnome(mode);
       this.renderer.setTheme(mode);
       this.renderer.p = this.palette;
-      const name = this.palette.gtkTheme ? ` · ${this.palette.gtkTheme}` : '';
-      this.renderer.appendText(paint('dim', `  theme → ${mode} (forced${name})`, this.palette));
+      this.renderer.appendText(paint('dim', `  theme → ${mode} (forced)`, this.palette));
+      this.renderer.appendText(paint('dim', `  ${this._themeDetails(this.palette)}`, this.palette));
     } else {
       this.renderer.appendText(paint('err', '  usage: /theme auto|dark|light', this.palette));
     }
