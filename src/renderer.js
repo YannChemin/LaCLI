@@ -122,7 +122,7 @@ export class Renderer {
   constructor(term, { palette, onThemeChange } = {}) {
     this.term = term;
     this.mode = palette?.name === 'light' ? 'light' : 'dark';
-    this.p = themeFor(this.mode);
+    this.p = palette || paletteFromGnome(this.mode);
     this.lines = [];        // rendered transcript lines (already wrapped)
     this.promptLines = [];  // current prompt render
     this.busy = false;
@@ -136,10 +136,14 @@ export class Renderer {
   }
 
   setTheme(mode) {
-    if (mode === this.mode) return;
     this.mode = mode;
-    this.p = themeFor(mode);
+    this.p = paletteFromGnome(mode);
     this.onThemeChange?.(mode);
+    this.repaintAll();
+  }
+
+  refreshPalette() {
+    this.p = paletteFromGnome(this.mode);
     this.repaintAll();
   }
 

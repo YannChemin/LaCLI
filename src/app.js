@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { Terminal, LineEditor } from './terminal.js';
 import { Renderer, renderMarkdown, visibleWidth } from './renderer.js';
 import {
-  detectTheme, watchGnomeTheme, themeFor, paint, RESET, BOLD, DIM, ITALIC, fg, bg,
+  detectTheme, watchGnomeTheme, paletteFromGnome, paint, RESET, BOLD, DIM, ITALIC, fg, bg,
 } from './theme.js';
 import { Config, CONFIG_PATH } from './config.js';
 import { chatStream, LLMError } from './llm.js';
@@ -34,7 +34,7 @@ export class App {
     this.cfg = new Config();
     this.term = new Terminal({ onResize: () => this.renderer?.draw() });
     this.themeMode = opts.theme || detectTheme();
-    this.palette = themeFor(this.themeMode);
+    this.palette = paletteFromGnome(this.themeMode);
     this.renderer = new Renderer(this.term, { palette: this.palette });
     this.editor = new LineEditor({
       history: [],
@@ -58,12 +58,13 @@ export class App {
     this.renderer.setPrompt('', 0, { placeholder: this.placeholder() });
     this.updateStatus();
 
-    // Live GNOME theme adaptation.
+    // Live GNOME theme adaptation (mode, gtk theme, accent, font).
     this.stopThemeWatch = watchGnomeTheme((mode) => {
       if (this.themeOverride) return; // user forced a theme
-      this.renderer.setTheme(mode);
       this.themeMode = mode;
-      this.palette = themeFor(mode);
+      this.palette = paletteFromGnome(mode);
+      this.renderer.p = this.palette;
+      this.renderer.repaintAll();
       this.updateStatus();
     });
 
@@ -530,14 +531,20 @@ export class App {
     if (mode === 'auto') {
       this.themeOverride = null;
       const detected = detectTheme();
-      this.renderer.setTheme(detected);
       this.themeMode = detected;
-      this.renderer.appendText(paint('dim', `  theme → auto (${detected})`, this.palette));
+      this.palette = paletteFromGnome(detected);
+      this.renderer.setTheme(detected);
+      this.renderer.p = this.palette;
+      const name = this.palette.gtkTheme ? ` · ${this.palette.gtkTheme}` : '';
+      this.renderer.appendText(paint('dim', `  theme → auto (${detected}${name})`, this.palette));
     } else if (mode === 'dark' || mode === 'light') {
       this.themeOverride = mode;
-      this.renderer.setTheme(mode);
       this.themeMode = mode;
-      this.renderer.appendText(paint('dim', `  theme → ${mode} (forced)`, this.palette));
+      this.palette = paletteFromGnome(mode);
+      this.renderer.setTheme(mode);
+      this.renderer.p = this.palette;
+      const name = this.palette.gtkTheme ? ` · ${this.palette.gtkTheme}` : '';
+      this.renderer.appendText(paint('dim', `  theme → ${mode} (forced${name})`, this.palette));
     } else {
       this.renderer.appendText(paint('err', '  usage: /theme auto|dark|light', this.palette));
     }
