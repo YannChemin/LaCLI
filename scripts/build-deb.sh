@@ -62,7 +62,7 @@ Description: Zen terminal agent with live GNOME theme adaptation
  .
  Features: live GNOME dark/light adaptation, slash commands with tab
  completion, agent tools (read/write/edit/bash/glob/grep), providers
- (Blablador default, Ollama, OpenAI, Anthropic, Mistral), session
+ (Ollama default, OpenAI, Anthropic, Mistral, custom), session
  persistence, zero npm dependencies.
 License: Unlicense
 CONTROL

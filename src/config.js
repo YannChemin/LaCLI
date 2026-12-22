@@ -7,21 +7,6 @@ import { loadConfigFile, saveConfigFile, CONFIG_PATH } from './theme.js';
 // ---------------------------------------------------------------------------
 
 export const PROVIDERS = {
-  blablador: {
-    name: 'Blablador (Helmholtz AI)',
-    kind: 'openai',
-    baseURL: 'https://api.blablador.fz-juelich.de/v1',
-    apiKeyEnv: ['BLABLADOR_API_KEY'],
-    apiKeyFile: ['~/.blablador_key'],
-    models: [
-      { id: 'alias-large', label: 'Blablador large (balanced)' },
-      { id: 'alias-fast', label: 'Blablador fast' },
-      { id: 'alias-code', label: 'Blablador code' },
-      { id: 'alias-huge', label: 'Blablador huge (slowest)' },
-      { id: 'alias-eve', label: 'Blablador EVE (Earth Observation)' },
-    ],
-    defaultModel: 'alias-large',
-  },
   ollama: {
     name: 'Ollama (local)',
     kind: 'openai',
@@ -65,9 +50,18 @@ export const PROVIDERS = {
     ],
     defaultModel: 'mistral-large-latest',
   },
+  custom: {
+    name: 'Custom (OpenAI-compatible)',
+    kind: 'openai',
+    baseURL: process.env.LACLI_API_BASE || 'http://localhost:8080/v1',
+    apiKeyEnv: ['LACLI_API_KEY'],
+    apiKeyFile: ['~/.lacli_key'],
+    models: process.env.LACLI_MODEL ? [{ id: process.env.LACLI_MODEL, label: process.env.LACLI_MODEL }] : [],
+    defaultModel: process.env.LACLI_MODEL || null,
+  },
 };
 
-const DEFAULT_PROVIDER = 'blablador';
+const DEFAULT_PROVIDER = 'ollama';
 
 function resolveApiKey(provider) {
   for (const env of provider.apiKeyEnv || []) {

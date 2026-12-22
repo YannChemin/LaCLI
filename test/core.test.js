@@ -159,7 +159,7 @@ test('tools: bash runs and reports exit codes', async () => {
 test('config: unknown provider falls back', async () => {
   const { Config } = await import('../src/config.js');
   const cfg = new Config();
-  cfg.provider = 'blablador';
-  assert.equal(cfg.providerDef.name.includes('Blablador'), true);
+  cfg.provider = 'custom';
+  assert.equal(cfg.providerDef.name.includes('Custom'), true);
   assert.throws(() => cfg.setProvider('nope'));
 });

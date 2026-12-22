@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Smoke test: drive lacli in a real pty, send keys, assert on output."""
+import json
 import os
 import pty
 import re
 import select
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin", "lacli.js")
+
+# Isolated config so the run never depends on the developer's own setup.
+CFG_DIR = tempfile.mkdtemp(prefix="lacli-smoke-")
+with open(os.path.join(CFG_DIR, "config.json"), "w") as _f:
+    json.dump({"provider": "custom", "model": "test-model"}, _f)
 
 
 def strip_ansi(text):
@@ -19,6 +26,7 @@ pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"] = "xterm-256color"
     os.environ["LACLI_THEME"] = "dark"
+    os.environ["XDG_CONFIG_HOME"] = CFG_DIR
     os.execvp("node", ["node", BIN])
 else:
     import fcntl
@@ -86,7 +94,7 @@ else:
         "truecolor fg": "38;2;" in text,
         "prompt char": "❯" in plain,
         "no banner": "version" not in plain.lower(),
-        "status line": "blablador" in plain and "alias-large" in plain,
+        "status line": "custom" in plain and "test-model" in plain,
     }
     ok = True
     for name, passed in checks.items():

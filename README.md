@@ -24,8 +24,8 @@ That's the whole interface.
 - **Slash commands & shortcuts** — everything is reachable from the keyboard.
 - **Agentic tools** — read, write, edit, bash, glob, grep, with an approval
   gate you can toggle off (`/approve`).
-- **Providers** — Blablador by default; switch to Ollama, OpenAI, Anthropic or
-  Mistral at any time with `/provider`.
+- **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
+  endpoint; switch at any time with `/provider`.
 - **Zero dependencies** — plain Node.js ≥ 18, raw-mode terminal, ANSI
   truecolor. Nothing to install but the binary.
 - **Sessions** — conversations persist under
@@ -68,7 +68,7 @@ LACLI_THEME=light lacli    # force a theme for this run
 |---|---|
 | `/help` | show help |
 | `/model [id]` | show or switch model |
-| `/provider <name>` | switch provider (blablador, ollama, openai, anthropic, mistral) |
+| `/provider <name>` | switch provider (ollama, openai, anthropic, mistral, custom) |
 | `/clear` | clear the transcript |
 | `/zen` | toggle zen mode (hide the status line) |
 | `/theme auto\|dark\|light` | force the color theme |
@@ -93,20 +93,23 @@ LACLI_THEME=light lacli    # force a theme for this run
 
 ## Providers & keys
 
-The default provider is [Blablador](https://blablador.fz-juelich.de)
-(Jülich). Set your key in the environment or a file:
+The default provider is Ollama (local, no key needed). For hosted providers
+set the usual environment variable:
 
 ```sh
-export BLABLADOR_API_KEY=...
-# or
-echo "sk-..." > ~/.blablador_key
+export OPENAI_API_KEY=...
+# or: ANTHROPIC_API_KEY, MISTRAL_API_KEY
 ```
 
-Models: `alias-large`, `alias-fast`, `alias-code`, `alias-huge`, `alias-eve`.
+Any OpenAI-compatible endpoint works via the `custom` provider:
 
-Other providers (Ollama, OpenAI, Anthropic, Mistral) are configured through
-`/provider` and the usual environment variables
-(`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MISTRAL_API_KEY`, …).
+```sh
+export LACLI_API_BASE=https://your-endpoint.example/v1
+export LACLI_API_KEY=...
+export LACLI_MODEL=your-model-id   # optional, otherwise discovered live
+# or store the key in a file:
+echo "sk-..." > ~/.lacli_key
+```
 
 Config lives in `~/.config/lacli/config.json`.
 

@@ -19,7 +19,7 @@ Description: Zen terminal agent with live GNOME theme adaptation
   - Slash commands (/help, /model, /provider, /zen, /theme, ...)
     with tab completion and keyboard shortcuts
   - Agent tools: read, write, edit, bash, glob, grep
-  - Providers: Blablador (default), Ollama, OpenAI, Anthropic, Mistral
+  - Providers: Ollama (default), OpenAI, Anthropic, Mistral, custom
   - Session persistence and --resume
   - Zero npm dependencies; plain Node.js >= 18
 License: Unlicense
