@@ -7,6 +7,9 @@ const execFileAsync = promisify(execFile);
 
 const MAX_OUTPUT = 20_000;      // chars kept from any tool output
 const MAX_READ_BYTES = 2 * 1024 * 1024;
+let _mcpManager = null;
+
+export function setMcpManager(mgr) { _mcpManager = mgr; }
 
 function truncate(s, max = MAX_OUTPUT) {
   if (s.length <= max) return s;
@@ -198,6 +201,69 @@ const tools = {
         walk(target, 0);
       }
       return truncate(out.length ? out.join('\n') : 'No matches.');
+    },
+  },
+
+  // --- MCP bridge tools -----------------------------------------------------
+
+  mcp_servers: {
+    name: 'mcp_servers',
+    description: 'List configured MCP tool servers (grassgis, debtool, geovision, xerj, ...) and whether they are available.',
+    parameters: { type: 'object', properties: {}, required: [] },
+    async run() {
+      if (!_mcpManager) return 'Error: MCP manager not initialized';
+      const servers = await _mcpManager.listServers();
+      return truncate(servers.map((s) => {
+        const st = s.available ? (s.connected ? 'connected' : 'available') : 'unavailable';
+        return `- ${s.name} [${st}] ${s.note || ''}${s.command ? `\n  command: ${s.command}` : ''}${s.error ? `\n  error: ${s.error}` : ''}`;
+      }).join('\n') || '(no MCP servers configured)');
+    },
+  },
+
+  mcp_tools: {
+    name: 'mcp_tools',
+    description: 'List tools exposed by an MCP server. Call this before using mcp_call to see tool names and input schemas.',
+    parameters: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'Server name: grassgis, debtool, geovision, or xerj' },
+      },
+      required: ['server'],
+    },
+    async run(args) {
+      if (!_mcpManager) return 'Error: MCP manager not initialized';
+      try {
+        const tools = await _mcpManager.listTools(args.server);
+        return truncate(tools.map((t) => {
+          const schema = t.inputSchema ? JSON.stringify(t.inputSchema) : '';
+          return `- ${t.name}: ${t.description || ''}${schema ? `\n  schema: ${schema}` : ''}`;
+        }).join('\n') || `(no tools from ${args.server})`);
+      } catch (e) {
+        return `Error listing tools for ${args.server}: ${e.message}`;
+      }
+    },
+  },
+
+  mcp_call: {
+    name: 'mcp_call',
+    description: 'Call a tool on an MCP server (grassgis, debtool, geovision, xerj). Use mcp_tools first to discover tool names and arguments. Read-only knowledge/search tools are safe to use freely.',
+    parameters: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'Server name: grassgis, debtool, geovision, or xerj' },
+        tool: { type: 'string', description: 'Tool name on that server (from mcp_tools)' },
+        arguments: { type: 'object', description: 'Arguments object for the tool (matches its input schema)' },
+      },
+      required: ['server', 'tool'],
+    },
+    async run(args) {
+      if (!_mcpManager) return 'Error: MCP manager not initialized';
+      try {
+        const res = await _mcpManager.callTool(args.server, args.tool, args.arguments || {});
+        return truncate(typeof res === 'string' ? res : JSON.stringify(res, null, 2));
+      } catch (e) {
+        return `Error calling ${args.server}.${args.tool}: ${e.message}`;
+      }
     },
   },
 };

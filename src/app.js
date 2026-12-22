@@ -16,9 +16,10 @@ import {
 } from './theme.js';
 import { Config, CONFIG_PATH, anthropicKeySource } from './config.js';
 import { chatStream, LLMError } from './llm.js';
-import { TOOL_DEFS, runTool } from './tools.js';
+import { TOOL_DEFS, runTool, setMcpManager } from './tools.js';
 import { buildCommands, slashCompleter } from './commands.js';
 import { copyToClipboard } from './clipboard.js';
+import { McpManager } from './mcp.js';
 
 const SYSTEM_PROMPT = `You are LaCLI, a concise terminal coding agent.
 You help with coding tasks: reading, writing, editing files, running commands, searching code.
@@ -34,6 +35,8 @@ export class App {
     this.opts = opts;
     this.cwd = process.cwd();
     this.cfg = new Config();
+    this.mcp = new McpManager(() => this.cfg.file || {});
+    setMcpManager(this.mcp);
     this.term = new Terminal({ onResize: () => this.renderer?.draw() });
     this.themeMode = opts.theme || detectTheme();
     this.palette = paletteFromGnome(this.themeMode);
@@ -380,6 +383,9 @@ export class App {
       case 'bash': return `bash: ${args.command}`;
       case 'glob': return `glob ${args.pattern}`;
       case 'grep': return `grep /${args.pattern}/`;
+      case 'mcp_servers': return 'mcp servers';
+      case 'mcp_tools': return `mcp tools ${args.server || ''}`.trim();
+      case 'mcp_call': return `mcp ${args.server || ''}.${args.tool || ''}`;
       default: return name;
     }
   }
@@ -399,6 +405,17 @@ export class App {
     // Auto-accept: reads everywhere; writes/edits only inside the launch folder.
     if (name === 'read' || name === 'glob' || name === 'grep') return true;
     if ((name === 'write' || name === 'edit') && this._isWithinCwd(args.path)) return true;
+    // MCP discovery is read-only.
+    if (name === 'mcp_servers' || name === 'mcp_tools') return true;
+    if (name === 'mcp_call') {
+      const server = String(args.server || '');
+      const tool = String(args.tool || '');
+      // These configured MCP servers are read-only knowledge/toolbox services.
+      // Gate obviously mutating tool names as a safety net.
+      const mutating = /(^|_)(store|remember|write|delete|remove|unlink|link|set|put|create|update|install|exec|run)($|_)/i;
+      if (['grassgis', 'debtool', 'geovision', 'xerj'].includes(server) && !mutating.test(tool)) return true;
+    }
+    if (this.cfg.autoApprove) return true;
     // Simple y/N confirmation: temporarily take over the key listener.
     return new Promise((resolveConfirm) => {
       const p = this.palette;
@@ -615,11 +632,80 @@ export class App {
   toggleMouse() {
     this.mouse = !this.mouse;
     this.term.setMouse(this.mouse);
+    this.renderer.appendText(
+      this.mouse
+        ? paint('dim', '  mouse on (wheel scroll; native text selection disabled)', this.palette)
+        : paint('dim', '  mouse off (native text selection enabled; use PgUp/PgDn to scroll)', this.palette),
+    );
     this.updateStatus();
-    const msg = this.mouse
-      ? '  mouse capture on (wheel scroll) — Ctrl+P to select/copy text'
-      : '  mouse capture off — select text normally, then Ctrl+Shift+C to copy; Ctrl+P to re-enable scroll';
-    this.renderer.appendText(paint('dim', msg, this.palette));
+  }
+
+  cmdMouse(args) {
+    const a = (args || '').trim().toLowerCase();
+    if (a === 'on') { this.mouse = true; this.term.setMouse(true); this.renderer.appendText(paint('dim', '  mouse on (wheel scroll; native text selection disabled)', this.palette)); this.updateStatus(); return; }
+    if (a === 'off') { this.mouse = false; this.term.setMouse(false); this.renderer.appendText(paint('dim', '  mouse off (native text selection enabled; use PgUp/PgDn to scroll)', this.palette)); this.updateStatus(); return; }
+    this.toggleMouse();
+  }
+
+  async cmdMcp(args) {
+    const p = this.palette;
+    const a = (args || '').trim();
+    if (!a || a === 'list') {
+      const servers = await this.mcp.listServers();
+      const lines = [paint('fg', 'MCP servers:', p, { bold: true })];
+      for (const s of servers) {
+        const st = !s.enabled ? paint('dim', 'disabled', p)
+          : s.connected ? paint('accent', 'connected', p)
+          : s.available ? paint('accent2', 'available', p)
+          : paint('err', 'unavailable', p);
+        lines.push(`  ${paint('accent', s.name.padEnd(12), p)} ${st}  ${paint('dim', s.note || '', p)}`);
+        if (s.command) lines.push(`    ${paint('dim', s.command, p)}`);
+        if (s.error) lines.push(`    ${paint('err', s.error, p)}`);
+      }
+      lines.push('');
+      lines.push(paint('dim', '  /mcp tools <server>        list tools', p));
+      lines.push(paint('dim', '  /mcp call <server> <tool> <json-args?>  call a tool', p));
+      lines.push(paint('dim', '  (The agent can also use these automatically via mcp_* tools.)', p));
+      this.renderer.append(lines);
+      return;
+    }
+    const parts = a.split(/\s+/);
+    const sub = parts[0];
+    if (sub === 'tools') {
+      const name = parts[1];
+      if (!name) { this.renderer.appendText(paint('err', '  usage: /mcp tools <server>', p)); return; }
+      this.renderer.appendText(paint('dim', `  listing tools from ${name}…`, p));
+      try {
+        const tools = await this.mcp.listTools(name);
+        const lines = [paint('fg', `${name} tools (${tools.length}):`, p, { bold: true })];
+        for (const t of tools) {
+          lines.push(`  ${paint('accent', t.name, p)} ${paint('dim', t.description || '', p)}`);
+        }
+        this.renderer.append(lines);
+      } catch (e) {
+        this.renderer.appendText(paint('err', `  ${e.message}`, p));
+      }
+      return;
+    }
+    if (sub === 'call') {
+      const name = parts[1];
+      const tool = parts[2];
+      if (!name || !tool) { this.renderer.appendText(paint('err', '  usage: /mcp call <server> <tool> <json-args?>', p)); return; }
+      const jsonStr = a.slice(a.indexOf(tool) + tool.length).trim();
+      let toolArgs = {};
+      if (jsonStr) {
+        try { toolArgs = JSON.parse(jsonStr); } catch (e) { this.renderer.appendText(paint('err', `  bad JSON args: ${e.message}`, p)); return; }
+      }
+      this.renderer.appendText(paint('dim', `  calling ${name}.${tool}…`, p));
+      try {
+        const res = await this.mcp.callTool(name, tool, toolArgs);
+        this.renderer.appendText(paint('fg', String(res), p));
+      } catch (e) {
+        this.renderer.appendText(paint('err', `  ${e.message}`, p));
+      }
+      return;
+    }
+    this.renderer.appendText(paint('err', '  usage: /mcp [list|tools <server>|call <server> <tool> <json>]', p));
   }
 
   copyLastAnswer() {
@@ -641,13 +727,6 @@ export class App {
 
   async cmdCopy() {
     this.copyLastAnswer();
-  }
-
-  async cmdMouse(args) {
-    const a = (args || '').trim().toLowerCase();
-    if (a === 'on') this.mouse = false; // toggleMouse will flip
-    else if (a === 'off') this.mouse = true;
-    this.toggleMouse();
   }
 
   async cmdCompact() {

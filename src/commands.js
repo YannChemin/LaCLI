@@ -60,6 +60,11 @@ export function buildCommands(app) {
       run: (args) => app.cmdMouse(args),
     },
     {
+      name: 'mcp',
+      description: 'list/use MCP tool servers (grassgis, debtool, geovision, xerj)',
+      run: (args) => app.cmdMcp(args),
+    },
+    {
       name: 'cwd',
       description: 'show working directory',
       run: () => app.cmdCwd(),
