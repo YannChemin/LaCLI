@@ -1,0 +1,2 @@
+# Files are staged by debian/rules (override_dh_install) to keep
+# the runtime under /usr/lib/lacli and the launcher at /usr/bin/lacli.

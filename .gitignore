@@ -1,4 +1,10 @@
 node_modules/
 *.log
 test/smoke-raw.txt
+dist/
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/*.debhelper.log
+debian/*.substvars
+debian/lacli/
 .DS_Store

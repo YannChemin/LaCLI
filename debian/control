@@ -1,0 +1,25 @@
+Source: lacli
+Section: interpreters
+Priority: optional
+Maintainer: Yann Chemin <yann.chemin@example.com>
+
+Package: lacli
+Architecture: all
+Depends: nodejs (>= 18)
+Recommends: gnome-terminal
+Suggests: gsettings-desktop-schemas
+Description: Zen terminal agent with live GNOME theme adaptation
+ LaCLI is a minimalistic, zero-dependency command-line agent in the
+ spirit of Mistral Vibe and Claude Code. It opens straight to a prompt
+ (no banner, no logo), adapts seamlessly to the running GNOME theme
+ (dark or light, live) and stays out of the way.
+ .
+ Features:
+  - Live GNOME dark/light theme adaptation via gsettings monitor
+  - Slash commands (/help, /model, /provider, /zen, /theme, ...)
+    with tab completion and keyboard shortcuts
+  - Agent tools: read, write, edit, bash, glob, grep
+  - Providers: Blablador (default), Ollama, OpenAI, Anthropic, Mistral
+  - Session persistence and --resume
+  - Zero npm dependencies; plain Node.js >= 18
+License: Unlicense

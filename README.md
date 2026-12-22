@@ -41,6 +41,18 @@ npm link        # or: node bin/lacli.js
 
 No `npm install` needed — there are no dependencies.
 
+### Debian package
+
+```sh
+./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
+sudo dpkg -i dist/lacli_0.1.0_all.deb
+lacli
+```
+
+The package installs the runtime under `/usr/lib/lacli`, the launcher at
+`/usr/bin/lacli`, and depends only on `nodejs (>= 18)`. A `debian/` source
+package layout is also provided for `dpkg-buildpackage` / `debuild`.
+
 ## Usage
 
 ```sh
@@ -110,6 +122,8 @@ src/terminal.js   raw-mode terminal, key decoding, line editor
 src/renderer.js   append-only transcript, markdown rendering
 src/commands.js   slash commands
 src/app.js        wiring, agent loop, sessions
+scripts/          build-deb.sh (Debian package builder)
+debian/           Debian source package layout
 test/             unit tests + pty smoke tests
 ```
 

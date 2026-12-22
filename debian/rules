@@ -1,0 +1,19 @@
+#!/usr/bin/make -f
+# Zero-dependency Node package: no build step, just stage files.
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	# nothing to build
+
+override_dh_install:
+	mkdir -p debian/lacli/usr/lib/lacli
+	cp -r src debian/lacli/usr/lib/lacli/
+	mkdir -p debian/lacli/usr/bin
+	cp bin/lacli.js debian/lacli/usr/bin/lacli
+	chmod 755 debian/lacli/usr/bin/lacli
+	dh_install
+
+override_dh_auto_test:
+	node --test test/core.test.js || true

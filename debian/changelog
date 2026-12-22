@@ -1,0 +1,6 @@
+lacli (0.1.0) unstable; urgency=medium
+
+  * Initial release. Zen terminal agent with live GNOME theme
+    adaptation, zero dependencies, Unlicense.
+
+ -- Yann Chemin <yann.chemin@example.com>  Tue, 22 Dec 2026 08:38:25 +0000
