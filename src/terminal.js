@@ -103,13 +103,20 @@ export class Terminal {
       // CSI: scan for the final byte in the 0x40-0x7e range.
       let k = i + 2;
       while (k < data.length && !(data[k] >= '@' && data[k] <= '~')) k += 1;
-      const seq = data.slice(i + 2, k);
-      const consumed = Math.min(k + 1, data.length) - i;
+      // The sequence includes the final byte: the key map below uses final
+      // bytes as keys ('A', '3~', …) and the modifier check expects forms
+      // like '1;5C'. Slicing up to k would drop them and swallow every
+      // arrow / Home / End / Delete press.
+      const end = Math.min(k + 1, data.length);
+      const seq = data.slice(i + 2, end);
+      const consumed = end - i;
       const map = {
         A: 'up', B: 'down', C: 'right', D: 'left',
         H: 'home', F: 'end',
         Z: 'shift-tab',
-        '2~': 'insert', '3~': 'delete', '5~': 'pageup', '6~': 'pagedown',
+        '1~': 'home', '2~': 'insert', '3~': 'delete',
+        '4~': 'end', '5~': 'pageup', '6~': 'pagedown',
+        '7~': 'home', '8~': 'end',
       };
       if (map[seq]) this._emit({ key: map[seq] });
       else if (seq === '1;5C' || seq === '1;5D') this._emit({ key: seq.endsWith('C') ? 'word-right' : 'word-left' });
@@ -121,7 +128,8 @@ export class Terminal {
       return consumed;
     }
     if (next === 'O') {
-      const map = { P: 'f1', Q: 'f2', R: 'f3', S: 'f4' };
+      // SS3: function keys, plus application-cursor-mode Home/End.
+      const map = { P: 'f1', Q: 'f2', R: 'f3', S: 'f4', H: 'home', F: 'end' };
       if (map[data[i + 2]]) this._emit({ key: map[data[i + 2]] });
       return 3;
     }

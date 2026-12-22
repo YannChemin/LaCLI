@@ -1,11 +1,126 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { LineEditor } from '../src/terminal.js';
-import { visibleWidth, renderMarkdown } from '../src/renderer.js';
+import { Terminal, LineEditor } from '../src/terminal.js';
+import { Renderer, visibleWidth, renderMarkdown } from '../src/renderer.js';
 import { themeFor, mix, paint, PALETTES } from '../src/theme.js';
 import { globToRegExp, runTool, TOOL_DEFS } from '../src/tools.js';
 import { buildCommands, slashCompleter } from '../src/commands.js';
+
+// --- helpers ----------------------------------------------------------------
+
+/** Mock terminal that replays renderer ops onto a character grid. */
+class MockTerm {
+  constructor(cols = 80, rows = 24) {
+    this.cols = cols;
+    this.rows = rows;
+    this.grid = Array.from({ length: rows }, () => Array(cols).fill(' '));
+    this.row = 0;
+    this.col = 0;
+    this.cursor = null; // last position the renderer parked the caret at
+  }
+
+  write(s) {
+    const plain = s.replace(/\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07|\x1b[=>]/g, '');
+    for (const ch of plain) {
+      if (this.col < this.grid[this.row].length) this.grid[this.row][this.col] = ch;
+      this.col += 1;
+    }
+  }
+
+  moveTo(row, col) {
+    this.row = row - 1;
+    this.col = col - 1;
+    this.cursor = [row, col];
+  }
+
+  clearLine() { this.grid[this.row].fill(' '); }
+  clearScreen() { for (const r of this.grid) r.fill(' '); }
+  hideCursor() {}
+  showCursor() {}
+
+  line(n) { return this.grid[n - 1].join('').replace(/\s+$/, ''); }
+}
+
+test('Terminal: CSI sequences decode to keys (arrows, home/end, delete)', () => {
+  const t = new Terminal();
+  const events = [];
+  t.onKey((ev) => events.push(ev));
+  t._dispatch('\x1b[C');    // right
+  t._dispatch('\x1b[D');    // left
+  t._dispatch('\x1b[A');    // up
+  t._dispatch('\x1b[B');    // down
+  t._dispatch('\x1b[H');    // home
+  t._dispatch('\x1b[F');    // end
+  t._dispatch('\x1b[3~');   // delete
+  t._dispatch('\x1b[1~');   // home (xterm)
+  t._dispatch('\x1b[4~');   // end (xterm)
+  t._dispatch('\x1b[1;5C'); // ctrl-right
+  t._dispatch('\x1b[Z');    // shift-tab
+  t._dispatch('\x1bOH');    // home (application mode)
+  assert.deepEqual(events.map((e) => e.key), [
+    'right', 'left', 'up', 'down', 'home', 'end',
+    'delete', 'home', 'end', 'word-right', 'shift-tab', 'home',
+  ]);
+});
+
+test('Terminal: mixed printable + control chunks are not dropped', () => {
+  const t = new Terminal();
+  const events = [];
+  t.onKey((ev) => events.push(ev));
+  t._dispatch('ab\r');
+  t._dispatch('c\x7f');
+  assert.deepEqual(events, [
+    { key: 'chars', text: 'ab' }, { key: 'enter' },
+    { key: 'char', char: 'c' }, { key: 'backspace' },
+  ]);
+});
+
+test('Renderer: caret stays on the prompt line, not at the screen bottom', () => {
+  const term = new MockTerm(80, 24);
+  const r = new Renderer(term, {});
+  r.setPrompt('hello world', 11, { placeholder: 'ask' });
+  r.setStatus('status here');
+  // Caret must sit right after the typed text on the prompt row (row 1),
+  // not near row 24 — the old clear-below loop corrupted the row estimate.
+  assert.deepEqual(term.cursor, [1, visibleWidth('❯ hello world') + 1]);
+  assert.ok(term.cursor[0] <= 2);
+});
+
+test('Renderer: transcript line 1 survives later repaints', () => {
+  const term = new MockTerm(80, 24);
+  const r = new Renderer(term, {});
+  r.append(['first user line', 'second line']);
+  // Repaints that used to erase row 1 with a blanket clearLine at (1,1).
+  r.setPrompt('typing', 6, {});
+  r.setBusy(true, 'thinking');
+  assert.ok(term.line(3).includes('thinking'));
+  assert.equal(term.line(1), 'first user line');
+  r.setBusy(false);
+  r.setPrompt('', 0, { placeholder: 'ask' });
+  assert.equal(term.line(1), 'first user line');
+  assert.equal(term.line(2), 'second line');
+  // Prompt lands below the transcript.
+  assert.ok(term.line(3).includes('❯'));
+});
+
+test('Renderer: long prompt wraps and the caret follows the wrapped row', () => {
+  const term = new MockTerm(40, 20);
+  const r = new Renderer(term, {});
+  const long = 'x'.repeat(120);
+  r.setPrompt(long, 120, {});
+  // Width = 39; '❯ ' + 120 x's = 122 cols => rows of 39/39/39/5.
+  assert.ok(term.line(1).includes('❯'));
+  assert.ok(term.line(2).includes('x'));
+  assert.ok(term.line(3).includes('x'));
+  assert.equal(term.line(4), 'xxxxx');
+  // Caret sits after the last x on the final wrapped row.
+  assert.deepEqual(term.cursor, [4, 6]);
+  // Nothing overflows the terminal width.
+  for (let i = 0; i < term.rows; i++) {
+    assert.ok(visibleWidth(term.grid[i].join('')) <= term.cols);
+  }
+});
 
 test('LineEditor: insert, cursor, backspace', () => {
   const e = new LineEditor();

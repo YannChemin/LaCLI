@@ -10,48 +10,111 @@ import {
 } from './theme.js';
 
 const ANSI_LEN = /\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07|\x1b[=>]/g;
+const SGR_RE = /\x1b\[[0-9;]*m/y;
+const OSC_RE = /\x1b\][^\x07]*\x07/y;
+const ESC_RE = /\x1b[=>]/y;
+const RESET_SGR = '\x1b[0m';
+
+function codeWidth(code) {
+  return (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe4f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x1f300 && code <= 0x1f9ff)
+  ) ? 2 : 1;
+}
 
 export function visibleWidth(s) {
   // Strip ANSI, then count East-Asian wide chars as 2.
   const plain = s.replace(ANSI_LEN, '');
   let w = 0;
-  for (const ch of plain) {
-    const code = ch.codePointAt(0);
-    if (
-      (code >= 0x1100 && code <= 0x115f) ||
-      (code >= 0x2e80 && code <= 0xa4cf) ||
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0xf900 && code <= 0xfaff) ||
-      (code >= 0xfe30 && code <= 0xfe4f) ||
-      (code >= 0xff00 && code <= 0xff60) ||
-      (code >= 0xffe0 && code <= 0xffe6) ||
-      (code >= 0x1f300 && code <= 0x1f9ff)
-    ) w += 2;
-    else w += 1;
-  }
+  for (const ch of plain) w += codeWidth(ch.codePointAt(0));
   return w;
 }
 
+/**
+ * Character-level split of a styled line into chunks of at most `width`
+ * visible columns. ANSI sequences pass through untouched; a chunk that
+ * starts mid-run re-opens the SGR state active at the split point (the
+ * palette helpers close every run with RESET, so the active state is
+ * simply the sequences seen since the last reset).
+ */
+function hardSplit(line, width) {
+  const out = [];
+  let cur = '';
+  let curW = 0;
+  let active = '';
+  let i = 0;
+  while (i < line.length) {
+    let m = null;
+    let isSgr = false;
+    for (const re of [SGR_RE, OSC_RE, ESC_RE]) {
+      re.lastIndex = i;
+      m = re.exec(line);
+      if (m) { isSgr = re === SGR_RE; break; }
+    }
+    if (m) {
+      cur += m[0];
+      // Only SGR sequences affect the style carried onto continuation
+      // chunks; a reset clears it, anything else stays active.
+      if (isSgr) {
+        if (m[0] === RESET_SGR) active = '';
+        else active += m[0];
+      }
+      i += m[0].length;
+      continue;
+    }
+    const ch = String.fromCodePoint(line.codePointAt(i));
+    const w = codeWidth(ch.codePointAt(0));
+    if (curW + w > width) {
+      out.push(cur);
+      cur = active;
+      curW = 0;
+    }
+    cur += ch;
+    curW += w;
+    i += ch.length;
+  }
+  if (cur) out.push(cur);
+  return out.length ? out : [''];
+}
+
 function wrapAnsi(line, width) {
-  // Simple wrapper that keeps ANSI runs intact (we only emit simple SGR).
+  // Word wrapper that keeps ANSI runs intact (we only emit simple SGR);
+  // tokens wider than the line are hard-split so nothing can overflow.
   if (visibleWidth(line) <= width) return [line];
   const out = [];
   let cur = '';
   let curW = 0;
-  let ansiBuf = '';
   const words = line.split(/(\s+)/);
-  for (const word of words) {
+  for (const word0 of words) {
+    let word = word0;
+    if (visibleWidth(word) > width) {
+      // Single token wider than the line (URL, minified code, …): flush
+      // what we have, then hard-split the token across lines.
+      if (cur.trim()) {
+        out.push(cur);
+        cur = '';
+        curW = 0;
+      }
+      const chunks = hardSplit(word, width);
+      for (const chunk of chunks.slice(0, -1)) out.push(chunk);
+      word = chunks[chunks.length - 1];
+    }
     const w = visibleWidth(word);
     if (curW + w > width && cur.trim()) {
-      out.push(cur + ansiBuf);
+      out.push(cur);
       cur = '';
       curW = 0;
-      ansiBuf = '';
     }
     cur += word;
     curW += w;
   }
-  if (cur) out.push(cur + ansiBuf);
+  if (cur) out.push(cur);
   return out.length ? out : [''];
 }
 
@@ -183,11 +246,10 @@ export class Renderer {
       this._drawn = 0;
     }
 
-    // Move cursor to top of our region and repaint.
-    t.moveTo(1, 1);
-    t.clearLine();
-
-    // Draw transcript lines that changed.
+    // Draw transcript lines that changed. Every screen row we write is
+    // cleared immediately before being written, so no blanket clear is
+    // needed here: erasing line 1 up front would wipe the first transcript
+    // line on every repaint, since only lines >= _drawn get rewritten.
     for (let i = this._drawn; i < this.lines.length; i++) {
       t.moveTo(1 + i, 1);
       t.clearLine();
@@ -209,6 +271,10 @@ export class Renderer {
       place(this._renderBusy(width));
     }
     for (const line of completionBlock) place(line);
+    // Remember where the prompt block actually lands: `row` keeps advancing
+    // through the clear-below loop, so it can no longer be used to locate
+    // the prompt afterwards.
+    const promptStart = row;
     for (const line of promptBlock) place(line);
     for (const line of statusBlock) place(line);
 
@@ -219,11 +285,12 @@ export class Renderer {
       row += 1;
     }
 
-    // Cursor: on the prompt's editable position.
-    const promptRow = this.busy ? t.rows : row - statusBlock.length - promptBlock.length - (this.completion ? completionBlock.length : 0) - 1;
+    // Cursor: on the prompt's editable position — the prompt block may wrap
+    // over several rows, so add the wrapped row the caret belongs to.
     if (!this.busy && promptBlock.length) {
       const cursorCol = this._promptCursorCol ?? 1;
-      t.moveTo(Math.max(1, Math.min(t.rows, promptRow)), Math.max(1, Math.min(width, cursorCol)));
+      const cursorRow = promptStart + (this._promptCursorRow ?? 0);
+      t.moveTo(Math.max(1, Math.min(t.rows, cursorRow)), Math.max(1, Math.min(width, cursorCol)));
       t.showCursor();
     } else {
       t.hideCursor();
@@ -238,17 +305,33 @@ export class Renderer {
     const promptChar = this.busy ? ' ' : paint('accent', '❯', p, { bold: true });
     const prefix = `${promptChar} `;
 
+    let text;
+    let cursorOffset;
     if (!value && placeholder) {
-      const text = `${prefix}${paint('dim', placeholder, p, { italic: true })}`;
-      this._promptCursorCol = visibleWidth(prefix) + 1;
-      return [text];
+      text = `${prefix}${paint('dim', placeholder, p, { italic: true })}`;
+      cursorOffset = visibleWidth(prefix);
+    } else {
+      const before = value.slice(0, cursor);
+      const at = value.slice(cursor);
+      text = `${prefix}${before}${at ? fg(p.cursor) + at + RESET : ''}`;
+      cursorOffset = visibleWidth(prefix + before);
     }
 
-    const before = value.slice(0, cursor);
-    const at = value.slice(cursor);
-    const text = `${prefix}${before}${at ? fg(p.cursor) + at + RESET : ''}`;
-    this._promptCursorCol = visibleWidth(prefix + before) + 1;
-    return [text];
+    // Long input wraps instead of overflowing: a line wider than the
+    // terminal would wrap past the last row and desync every absolute
+    // cursor placement.
+    const lines = hardSplit(text, width);
+
+    // Map the edit point onto the wrapped block.
+    let off = cursorOffset;
+    let rowIdx = 0;
+    while (rowIdx < lines.length - 1 && off >= visibleWidth(lines[rowIdx])) {
+      off -= visibleWidth(lines[rowIdx]);
+      rowIdx += 1;
+    }
+    this._promptCursorRow = rowIdx;
+    this._promptCursorCol = off + 1;
+    return lines;
   }
 
   _renderCompletion(width) {

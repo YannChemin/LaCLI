@@ -30,7 +30,9 @@ async function* sseLines(res) {
 
 async function readError(res) {
   let body = '';
-  try { body = (await res.text()).slice(0, 500); } catch { /* ignore */ }
+  // Trim: a trailing newline in the provider body would otherwise become an
+  // empty transcript line when the error is appended.
+  try { body = (await res.text()).trim().slice(0, 500); } catch { /* ignore */ }
   return body;
 }
 

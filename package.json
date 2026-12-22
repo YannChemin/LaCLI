@@ -12,7 +12,7 @@
   },
   "scripts": {
     "start": "node bin/lacli.js",
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "keywords": [
     "cli",
