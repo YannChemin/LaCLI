@@ -101,6 +101,60 @@ else:
         "no banner": "version" not in plain.lower(),
         "status line": "custom" in plain and "test-model" in plain,
     }
+    # Second run: launch with -c in an isolated HOME containing one prior session.
+    resume_home = tempfile.mkdtemp(prefix="lacli-resume-smoke-")
+    sessions = os.path.join(resume_home, ".local", "share", "lacli", "sessions")
+    os.makedirs(sessions)
+    with open(os.path.join(sessions, "prior.json"), "w") as _f:
+        json.dump({
+            "id": "prior-session",
+            "cwd": ROOT,
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "messages": [
+                {"role": "user", "content": "previous fixture question"},
+                {"role": "assistant", "content": "previous fixture answer"},
+            ],
+            "transcript": [
+                {"role": "user", "text": "previous fixture question"},
+                {"role": "assistant", "text": "previous fixture answer"},
+            ],
+        }, _f)
+
+    pid2, fd2 = pty.fork()
+    if pid2 == 0:
+        os.environ["TERM"] = "xterm-256color"
+        os.environ["LACLI_THEME"] = "dark"
+        os.environ["XDG_CONFIG_HOME"] = XDG_ROOT
+        os.environ["HOME"] = resume_home
+        os.execvp("node", ["node", BIN, "-c"])
+    else:
+        output2 = bytearray()
+        end = time.time() + 2.0
+        while time.time() < end:
+            r, _, _ = select.select([fd2], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(fd2, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output2.extend(chunk)
+        try:
+            os.write(fd2, b"/quit\r")
+        except OSError:
+            pass
+        try:
+            os.close(fd2)
+        except OSError:
+            pass
+        plain2 = strip_ansi(output2.decode("utf-8", "replace"))
+        checks["-c resumes prior session"] = (
+            "resumed lacli" in plain2
+            and "previous fixture question" in plain2
+            and "previous fixture answer" in plain2
+        )
+
     ok = True
     for name, passed in checks.items():
         print(("PASS" if passed else "FAIL"), name)

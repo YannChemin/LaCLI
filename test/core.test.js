@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { Terminal, LineEditor } from '../src/terminal.js';
 import { Renderer, visibleWidth, renderMarkdown } from '../src/renderer.js';
@@ -416,4 +419,136 @@ test('config: user-defined providers merge into the registry', async () => {
   assert.equal('x' in bad, false);
   assert.equal('y' in bad, false);
   assert.equal('z' in bad, false);
+});
+
+// --- cross-agent resume -----------------------------------------------------
+
+test('resume: discovers LaCLI, Claude, Vibe, Goose and Aider caches for cwd', async () => {
+  const { discoverSessions, resumeLatest } = await import('../src/resume.js');
+  const root = mkdtempSync(join(tmpdir(), 'lacli-resume-'));
+  const home = join(root, 'home');
+  const cwd = join(root, 'project');
+  const sessionsDir = join(home, '.local', 'share', 'lacli', 'sessions');
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const put = (p, s) => { mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, s); };
+
+  // Unrelated folder must be ignored.
+  put(join(sessionsDir, 'old.json'), JSON.stringify({
+    id: 'old', cwd: join(root, 'other'), updated: '2030-01-01T00:00:00.000Z',
+    messages: [{ role: 'user', content: 'other project' }], transcript: [],
+  }));
+  put(join(sessionsDir, 'own.json'), JSON.stringify({
+    id: 'own', cwd, updated: '2026-12-01T10:00:00.000Z',
+    messages: [{ role: 'user', content: 'laCLI work' }],
+    transcript: [{ role: 'user', text: 'laCLI work' }],
+  }));
+
+  // Claude JSONL
+  const claudeFile = join(home, '.claude', 'projects', '-proj', 'c1.jsonl');
+  put(claudeFile, [
+    JSON.stringify({ type: 'user', cwd, timestamp: '2026-12-02T10:00:00.000Z', message: { role: 'user', content: 'claude prompt' } }),
+    JSON.stringify({ type: 'assistant', cwd, timestamp: '2026-12-02T10:01:00.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'claude answer' }] } }),
+    JSON.stringify({ type: 'user', cwd, timestamp: '2026-12-02T10:02:00.000Z', message: { role: 'user', content: '<local-command-stdout>noise</local-command-stdout>' } }),
+  ].join('\n') + '\n');
+
+  // Vibe unified session
+  const vibe = join(home, '.vibe', 'logs', 'session', 'unified', 'v1');
+  put(join(vibe, 'meta.json'), JSON.stringify({
+    title: 'Vibe task', end_time: '2026-12-03T10:00:00.000Z',
+    environment: { working_directory: cwd },
+  }));
+  put(join(vibe, 'chunks', 'a.json'), JSON.stringify([
+    { turn_index: 0, createdAt: 1, message: { role: 'user', content: [{ type: 'text', text: 'vibe prompt' }] } },
+    { turn_index: 0, createdAt: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'vibe answer' }] } },
+  ]));
+
+  // Goose SQLite export as jsonl
+  const gooseFile = join(home, '.local', 'share', 'goose', 'sessions', 'g1.jsonl');
+  put(gooseFile, [
+    JSON.stringify({ role: 'user', content: [{ type: 'text', text: 'goose prompt' }] }),
+    JSON.stringify({ role: 'assistant', content: [{ type: 'text', text: 'goose answer' }] }),
+  ].join('\n') + '\n');
+  const old = new Date('2026-12-02T00:00:00.000Z');
+  utimesSync(claudeFile, old, old);
+  utimesSync(gooseFile, old, old);
+
+  // Aider chat history inside cwd
+  const aiderFile = join(cwd, '.aider.chat.history.md');
+  put(aiderFile, '> aider prompt\n\naider answer\n');
+  utimesSync(aiderFile, old, old);
+
+  const found = await discoverSessions(cwd, sessionsDir, home);
+  assert.deepEqual(found.map((c) => c.source).sort(), ['aider', 'claude', 'goose', 'lacli', 'vibe']);
+  assert.equal(found.some((c) => c.id === 'old'), false);
+  assert.equal(found.find((c) => c.source === 'vibe').updated, '2026-12-03T10:00:00.000Z');
+
+  const latest = await resumeLatest(cwd, sessionsDir, home);
+  assert.equal(latest.candidate.source, 'vibe');
+  assert.deepEqual(latest.data.messages.map((m) => `${m.role}:${m.content}`), [
+    'user:vibe prompt', 'assistant:vibe answer',
+  ]);
+
+  const claude = await resumeLatest(cwd, sessionsDir, home);
+  assert.ok(claude.candidate);
+  const claudeCandidate = found.find((c) => c.source === 'claude');
+  const claudeData = await claudeCandidate.load();
+  assert.deepEqual(claudeData.messages.map((m) => m.role), ['user', 'assistant']);
+  assert.equal(claudeData.messages[0].content, 'claude prompt');
+  assert.equal(claudeData.messages[1].content, 'claude answer');
+
+  const aiderData = await found.find((c) => c.source === 'aider').load();
+  assert.equal(aiderData.messages[0].content, 'aider prompt');
+  const gooseData = await found.find((c) => c.source === 'goose').load();
+  assert.equal(gooseData.messages[1].content, 'goose answer');
+});
+
+test('resume: OpenCode SQLite session/part normalization', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { discoverSessions } = await import('../src/resume.js');
+  const root = mkdtempSync(join(tmpdir(), 'lacli-oc-'));
+  const home = join(root, 'home');
+  const cwd = join(root, 'project');
+  const db = join(home, '.local', 'share', 'opencode', 'opencode.db');
+  mkdirSync(join(db, '..'), { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  try {
+    execFileSync('python3', ['-c', `
+import sqlite3, json, sys
+db = sys.argv[1]
+con = sqlite3.connect(db)
+con.executescript('''
+CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+''')
+con.execute('INSERT INTO session_v2 VALUES (?,?,?,?,?)', ('ses_1', sys.argv[2], 'OC task', 1000, 1798000000000))
+con.execute('INSERT INTO session_message VALUES (?,?,?,?,?)', ('m1', 'ses_1', 'user', 1, json.dumps({'text': 'oc prompt'})))
+con.execute('INSERT INTO session_message VALUES (?,?,?,?,?)', ('m2', 'ses_1', 'assistant', 2, json.dumps({'content': []})))
+con.execute('INSERT INTO session_part VALUES (?,?,?,?)', ('m2', 0, 'text', json.dumps({'type': 'text', 'text': 'oc answer'})))
+con.commit()
+`, db, cwd], { stdio: 'pipe' });
+  } catch {
+    return; // python3 sqlite3 unavailable; skip
+  }
+  const found = await discoverSessions(cwd, join(home, 'sessions'), home);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].source, 'opencode');
+  const data = await found[0].load();
+  assert.deepEqual(data.messages.map((m) => `${m.role}:${m.content}`), [
+    'user:oc prompt', 'assistant:oc answer',
+  ]);
+});
+
+test('resume: CLI flags parse --continue/-c/--resume/-r and source filter', async () => {
+  const { parseArgs } = await import('../src/app.js');
+  for (const flag of ['--continue', '-c', '--resume', '-r']) {
+    assert.equal(parseArgs([flag]).resume, true, flag);
+    assert.equal(parseArgs(['hello', flag]).initialPrompt, 'hello', flag);
+    assert.equal(parseArgs([flag, 'opencode']).resume, 'opencode', flag);
+  }
+  assert.equal(parseArgs(['--resume=vibe']).resume, 'vibe');
+  assert.equal(parseArgs(['--continue=claude', 'do work']).initialPrompt, 'do work');
+  assert.equal(parseArgs(['--no-resume']).noResume, true);
+  assert.equal(parseArgs(['--theme=light']).theme, 'light');
 });

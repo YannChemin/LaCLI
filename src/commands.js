@@ -65,6 +65,16 @@ export function buildCommands(app) {
       run: (args) => app.cmdMcp(args),
     },
     {
+      name: 'sessions',
+      description: 'list previous agent sessions for this folder',
+      run: (args) => app.cmdSessions(args),
+    },
+    {
+      name: 'resume',
+      description: 'resume a previous session [/resume <source|id>]',
+      run: (args) => app.cmdResume(args),
+    },
+    {
       name: 'cwd',
       description: 'show working directory',
       run: () => app.cmdCwd(),

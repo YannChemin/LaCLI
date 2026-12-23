@@ -20,6 +20,7 @@ import { TOOL_DEFS, runTool, setMcpManager } from './tools.js';
 import { buildCommands, slashCompleter } from './commands.js';
 import { copyToClipboard } from './clipboard.js';
 import { McpManager } from './mcp.js';
+import { discoverSessions } from './resume.js';
 
 const SYSTEM_PROMPT = `You are LaCLI, a concise terminal coding agent.
 You help with coding tasks: reading, writing, editing files, running commands, searching code.
@@ -56,6 +57,7 @@ export class App {
     this.running = false;
     this.transcriptLog = [];
     this.usage = { prompt: 0, completion: 0 };
+    this.sessionCandidates = [];
   }
 
   // --- lifecycle -------------------------------------------------------------
@@ -77,7 +79,9 @@ export class App {
     });
 
     this.term.onKey((ev) => this.onKey(ev));
-    this.loadSession();
+    await this.loadSession();
+    this.updateStatus();
+    this.refreshPrompt();
 
     if (this.opts.initialPrompt) {
       this.onSubmit(this.opts.initialPrompt);
@@ -776,6 +780,53 @@ export class App {
     this.renderer.appendText(paint('dim', `  ${this.cwd}`, this.palette));
   }
 
+  async cmdSessions() {
+    const p = this.palette;
+    this.sessionCandidates = await discoverSessions(this.cwd, SESSIONS_DIR);
+    if (!this.sessionCandidates.length) {
+      this.renderer.appendText(paint('dim', `  no previous agent sessions for ${this.cwd}`, p));
+      return;
+    }
+    const counts = {};
+    for (const c of this.sessionCandidates) counts[c.source] = (counts[c.source] || 0) + 1;
+    const summary = Object.entries(counts).map(([k, n]) => `${k}:${n}`).join('  ');
+    const lines = [
+      paint('fg', `previous sessions in ${this.cwd}:`, p, { bold: true }),
+      paint('dim', `  ${summary} (${this.sessionCandidates.length} total)`, p),
+    ];
+    for (const c of this.sessionCandidates.slice(0, 25)) {
+      const when = (c.updated || '?').slice(0, 16).replace('T', ' ');
+      lines.push(`  ${paint('accent', c.source.padEnd(9), p)} ${paint('dim', when, p)}  ${paint('fg', String(c.title).slice(0, 70), p)}`);
+    }
+    lines.push(paint('dim', '  resume with: /resume [source|id]  or launch: lacli -c', p));
+    this.renderer.append(lines);
+  }
+
+  async cmdResume(args) {
+    await this.loadSessionFromArg(args);
+  }
+
+  async loadSessionFromArg(filter) {
+    const p = this.palette;
+    if (!this.sessionCandidates.length) {
+      this.sessionCandidates = await discoverSessions(this.cwd, SESSIONS_DIR);
+    }
+    const f = (filter || '').trim().toLowerCase();
+    const pool = f
+      ? this.sessionCandidates.filter((c) => c.source === f || String(c.id).toLowerCase().includes(f))
+      : this.sessionCandidates;
+    for (const c of pool) {
+      try {
+        const data = await c.load();
+        if (data.messages?.length) {
+          this.applySession(c, data);
+          return;
+        }
+      } catch { /* try next */ }
+    }
+    this.renderer.appendText(paint('err', `  no resumable session${f ? ` matching "${f}"` : ''} for ${this.cwd}`, p));
+  }
+
   // --- session persistence -----------------------------------------------------------
 
   sessionFile() {
@@ -796,30 +847,68 @@ export class App {
     } catch { /* best effort */ }
   }
 
-  loadSession() {
-    // Resume most recent session if started with --resume and it matches cwd.
-    if (!this.opts.resume) return;
-    try {
-      const files = readdirSync(SESSIONS_DIR)
-        .filter((f) => f.endsWith('.json'))
-        .map((f) => ({ f, t: readFileSync(join(SESSIONS_DIR, f), 'utf8') }))
-        .sort((a, b) => (JSON.parse(b.t).updated || '').localeCompare(JSON.parse(a.t).updated || ''));
-      for (const { f, t } of files) {
-        const data = JSON.parse(t);
-        if (data.cwd === this.cwd && data.messages?.length) {
-          this.sessionId = data.id;
-          this.messages = data.messages;
-          this.transcriptLog = data.transcript || [];
-          this.usage = data.usage || { prompt: 0, completion: 0 };
-          for (const e of this.transcriptLog) {
-            if (e.role === 'user') this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${e.text}`]);
-            else if (e.role === 'assistant') this.renderer.append(renderMarkdown(e.text, this.palette));
-          }
-          this.renderer.appendText(paint('dim', `— resumed session ${data.id.slice(0, 8)} —`, this.palette));
-          break;
-        }
+  /** Apply a session loaded from any supported agent/cache. */
+  applySession(candidate, data) {
+    this.messages = data.messages || [];
+    this.transcriptLog = data.transcript?.length
+      ? data.transcript
+      : this.messages
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+        .map((m) => ({ role: m.role, text: m.content }));
+    this.usage = data.usage || { prompt: 0, completion: 0 };
+    if (candidate.source === 'lacli' && data.id) this.sessionId = data.id;
+
+    // Replay the visible tail of the transcript (capped so startup stays fast).
+    let shown = 0;
+    for (const e of this.transcriptLog.slice(-60)) {
+      if (shown > 32_000) break;
+      if (e.role === 'user') {
+        shown += (e.text || '').length;
+        this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${e.text}`]);
+      } else if (e.role === 'assistant') {
+        shown += (e.text || '').length;
+        this.renderer.append(renderMarkdown(e.text, this.palette));
       }
-    } catch { /* no sessions */ }
+    }
+    const p = this.palette;
+    const ago = candidate.updated ? candidate.updated.slice(0, 16).replace('T', ' ') : '?';
+    this.renderer.appendText(paint('dim',
+      `— resumed ${candidate.source} · ${String(candidate.id).slice(0, 12)} · ${ago} · ${this.messages.length} msgs —`, p));
+    this.updateStatus();
+  }
+
+  /** Find previous Vibe/Claude/OpenCode/Goose/Aider/LaCLI sessions for cwd
+   *  and continue from the freshest one when --continue/-c/--resume/-r is set
+   *  (or when config.autoResume is enabled). */
+  async loadSession() {
+    const opt = this.opts.resume || this.opts.continue;
+    const auto = this.opts.noResume ? false : Boolean(this.cfg.file?.autoResume);
+    if (!opt && !auto) return;
+    const filter = typeof opt === 'string' ? opt.toLowerCase() : null;
+
+    try {
+      this.sessionCandidates = await discoverSessions(this.cwd, SESSIONS_DIR);
+      const pool = filter
+        ? this.sessionCandidates.filter((c) => c.source === filter
+          || String(c.id).toLowerCase().includes(filter))
+        : this.sessionCandidates;
+      for (const c of pool) {
+        try {
+          const data = await c.load();
+          if (data.messages?.length) {
+            this.applySession(c, data);
+            return;
+          }
+        } catch { /* try next */ }
+      }
+      if (filter) {
+        this.renderer.appendText(paint('dim', `  no resumable session matching "${filter}" in ${this.cwd}`, this.palette));
+      } else {
+        this.renderer.appendText(paint('dim', `  no previous agent sessions found for ${this.cwd}`, this.palette));
+      }
+    } catch (err) {
+      this.renderer.appendText(paint('dim', `  resume scan failed: ${err.message}`, this.palette));
+    }
   }
 
   quit() {
@@ -828,19 +917,56 @@ export class App {
   }
 }
 
-export async function startApp(argv) {
+const RESUME_SOURCES = new Set(['lacli', 'vibe', 'claude', 'opencode', 'goose', 'aider']);
+
+/** Parse CLI arguments without launching the TUI (exported for tests). */
+export function parseArgs(argv) {
   const opts = {};
   let theme = null;
+  const promptParts = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--resume' || a === '-r') opts.resume = true;
-    else if (a === '--theme') theme = argv[++i];
-    else if (a === '--help' || a === '-h') {
-      process.stdout.write('lacli — zen terminal coding agent\n\nusage: lacli [prompt] [--resume] [--theme dark|light]\n');
-      process.exit(0);
+    if (a === '--continue' || a === '-c' || a === '--resume' || a === '-r') {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-') && (RESUME_SOURCES.has(next.toLowerCase()) || /^(ses_|[0-9a-f]{8}-)/i.test(next))) {
+        opts.resume = next;
+        i++;
+      } else {
+        opts.resume = true;
+      }
+    } else if (a.startsWith('--continue=') || a.startsWith('--resume=')) {
+      opts.resume = a.split('=').slice(1).join('=');
+    } else if (a === '--no-resume' || a === '--fresh') {
+      opts.noResume = true;
+      opts.resume = false;
+    } else if (a === '--theme') {
+      theme = argv[++i];
+    } else if (a.startsWith('--theme=')) {
+      theme = a.slice('--theme='.length);
+    } else if (a === '--help' || a === '-h') {
+      opts.help = true;
+    } else if (!a.startsWith('-')) {
+      promptParts.push(a);
     }
-    else if (!a.startsWith('-')) opts.initialPrompt = a;
   }
-  const app = new App({ ...opts, theme });
+  if (promptParts.length) opts.initialPrompt = promptParts.join(' ');
+  if (theme) opts.theme = theme;
+  return opts;
+}
+
+export async function startApp(argv) {
+  const opts = parseArgs(argv);
+  if (opts.help) {
+    process.stdout.write(
+      'lacli — zen terminal coding agent\n\n'
+      + 'usage: lacli [prompt] [--continue|-c|--resume|-r [source]] [--no-resume] [--theme dark|light]\n\n'
+      + '  -c, --continue, -r, --resume   resume latest previous session in this folder\n'
+      + '                                 (LaCLI, Vibe, Claude Code, OpenCode, Goose, Aider)\n'
+      + '  --resume opencode              pick a specific agent by source\n'
+      + '  --no-resume                    ignore config.autoResume\n',
+    );
+    return;
+  }
+  const app = new App(opts);
   await app.start();
 }

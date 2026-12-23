@@ -1,3 +1,13 @@
+lacli (0.2.3) unstable; urgency=medium
+
+  * Cross-agent resume: -c/--continue/-r/--resume discovers previous
+    Vibe, Claude Code, OpenCode, Goose, Aider and LaCLI sessions in/about
+    the launch folder, evaluates recency and folder relevance, and
+    continues from the latest one. /sessions lists candidates, /resume
+    picks a source/id, and config.autoResume enables it by default.
+
+ -- Yann Chemin <yann.chemin@example.com>  Wed, 23 Dec 2026 10:00:00 +0000
+
 lacli (0.2.2) unstable; urgency=medium
 
   * Add MCP stdio bridge and /mcp command for local MCP servers

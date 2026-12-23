@@ -58,7 +58,8 @@ There is no `src/agent.js`; the agent loop lives in `App.turn()` /
 
 1. `bin/lacli.js` → `startApp(argv)` in `src/app.js`.
 2. `App.start()` enters the alt screen, installs the key listener, starts
-   the GNOME theme watcher, loads a session if `--resume`.
+   the GNOME theme watcher, then awaits `App.loadSession()` when
+   `-c`/`--continue`/`-r`/`--resume` (or `config.autoResume`) is set.
 3. Every keystroke: `Terminal._dispatch` decodes bytes into key events
    (`{key:'char',char}`, `{key:'enter'}`, `{key:'up'}`, …) → `App.onKey` →
    `LineEditor` mutates → `App.refreshPrompt()` → `Renderer.setPrompt`.
@@ -169,8 +170,14 @@ feeds `t._dispatch` directly — no pty needed).
 - `/compact` replaces old history with a model-generated summary keeping
   the last 6 messages.
 - Sessions auto-save after every turn to
-  `~/.local/share/lacli/sessions/<uuid>.json`; `--resume` loads the newest
-  session whose `cwd` matches.
+  `~/.local/share/lacli/sessions/<uuid>.json`. `src/resume.js` implements
+  cross-agent discovery for LaCLI JSON sessions, OpenCode SQLite
+  (`session_v2`/`session_message`/`session_part`), Claude Code JSONL,
+  Vibe unified session chunks, Goose SQLite/exports and Aider chat history;
+  `-c`/`--continue`/`-r`/`--resume` pick the freshest candidate relevant to
+  `cwd` (with relevance as tie-breaker), normalize it to bounded
+  `{role,content}` messages, replay its tail and continue in a new LaCLI
+  session. `/sessions` lists candidates, `/resume <source|id>` picks one.
 - Interrupt: Esc or Ctrl-C during a run aborts via `AbortController`; the
   partial assistant turn is not pushed into history (only the "interrupted"
   note is displayed).

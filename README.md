@@ -32,8 +32,11 @@ That's the whole interface.
   endpoint; switch at any time with `/provider`.
 - **Zero dependencies** — plain Node.js ≥ 18, raw-mode terminal, ANSI
   truecolor. Nothing to install but the binary.
-- **Sessions** — conversations persist under
-  `~/.local/share/lacli/sessions/`; resume with `lacli --resume`.
+- **Cross-agent resume** — `lacli -c` / `--continue` (or `-r` / `--resume`)
+  discovers previous sessions for the launch folder from LaCLI, Vibe, Claude
+  Code, OpenCode, Goose and Aider, evaluates freshness and relevance, and
+  continues from the latest one. Use `/sessions` to inspect them and
+  `/resume <source|id>` to pick a specific one.
 
 ## Install
 
@@ -61,10 +64,19 @@ package layout is also provided for `dpkg-buildpackage` / `debuild`.
 
 ```sh
 lacli                      # start a session
-lacli --resume             # pick up the last session
+lacli -c                   # continue from the latest previous agent session here
+lacli --resume opencode    # continue from the latest OpenCode session here
 lacli "explain this repo"  # start with an initial prompt
+lacli --no-resume          # ignore config.autoResume
 LACLI_THEME=light lacli    # force a theme for this run
 ```
+
+`-c`, `--continue`, `-r` and `--resume` all look for cached conversations in
+and about the current folder (LaCLI, Vibe, Claude Code, OpenCode, Goose,
+Aider), rank them by recency with a folder-relevance tie-breaker, and replay
+the newest one so the LLM can pick up where the previous agent left off.
+Set `"autoResume": true` in `~/.config/lacli/config.json` to always do this on
+startup.
 
 ### Commands
 
@@ -82,6 +94,9 @@ LACLI_THEME=light lacli    # force a theme for this run
 | `/copy` | copy the last answer to the clipboard |
 | `/mouse [on\|off]` | toggle mouse capture (off = native text selection) |
 | `/cwd` | show working directory |
+| `/sessions` | list previous agent sessions for this folder |
+| `/resume [source\|id]` | load a previous session |
+| `/mcp` | list/use MCP tool servers |
 | `/quit` | exit |
 
 ### Keys
