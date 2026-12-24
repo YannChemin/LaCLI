@@ -298,9 +298,9 @@ against that, and sends the same turn again — one retry, then a real error.
 | `contextWindow` | per model | `"contextWindow": 262144`, `$LACLI_CONTEXT_WINDOW`, `--context 262144` |
 
 `/context` prints the whole story — used, window, percentage, where the window
-came from, and the last prompt the server actually counted. `/compact` does it on
-demand (`/compact now` forces it at any size), `/clear` resets the counters, and
-the status line grows a `· 61% ctx` once the fill is worth watching.
+came from, and the last prompt the server actually counted. A bare `/compact` does
+it on demand at any size, `/compact status` is `/context`, `/clear` resets the
+counters, and the status line grows a `· 61% ctx` once the fill is worth watching.
 
 What survives a compaction: the system prompt, a summary written by the model
 itself, and the last few messages of real work. Tool calls and their output
