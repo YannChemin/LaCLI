@@ -563,7 +563,7 @@ function safeSegment(tokens) {
   }
   if (cmd === 'apt') return ['list', 'search', 'show', 'policy', 'depends', 'rdepends'].includes(verbOf(args));
   // command builtin: only locating a command is read-only.
-  if (cmd === 'command') return args.some((a) => /^(-v|-V|--version)$/.test(a));
+  if (cmd === 'command') return args.length === 0 || args.some((a) => /^(-v|-V|--version)$/.test(a));
   // Debian sysv wrappers: only status-style queries, never start/restart.
   // service NAME ACTION: the action is the second bare word.
   if (cmd === 'service') {

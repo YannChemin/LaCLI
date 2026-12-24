@@ -702,7 +702,7 @@ test('approval: greenlisted read-only tools and their guards', async () => {
     'apt list --upgradable', 'apt policy nginx', 'apt-cache showpkg nginx',
     'apt-config dump', 'dpkg -l', 'dpkg -L openssl', 'dpkg --status bash',
     'dpkg --compare-versions 1.2 le 1.3', 'dpkg --assert supports-statedir',
-    'dpkg-deb -f pkg.deb', 'dpkg-deb --fs-list pkg.deb',
+    'dpkg-deb -f pkg.deb', 'dpkg-deb -c pkg.deb', 'dpkg-deb -I pkg.deb',
     'dpkg-query -W',
     'getent passwd', 'getent hosts example.com',
     'command', 'command -v grep', 'command -v',
