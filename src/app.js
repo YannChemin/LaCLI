@@ -1112,9 +1112,12 @@ export class App {
     const window = this.ctx.window || 1;
     // Keep the tail the work is actually happening in, but never more than a
     // quarter of the window: when the server has just refused a prompt, the
-    // recent tool dumps are part of the problem, not the history.
-    let keep = 6;
-    while (keep > 1 && estimateTokens(this.messages.slice(-keep)) > window * 0.25) keep -= 1;
+    // recent tool dumps are part of the problem, not the history. And never all
+    // of it — a summary of nothing is not a compaction, which is what a short
+    // but enormous transcript (one giant tool dump) would otherwise leave.
+    let keep = Math.min(6, this.messages.length - 1);
+    while (keep > 1 && (this.tailStart(keep) === 0
+      || estimateTokens(this.messages.slice(-keep)) > window * 0.25)) keep -= 1;
     const at = this.tailStart(keep);
     const old = this.messages.slice(0, at);
     const tail = this.messages.slice(at);
