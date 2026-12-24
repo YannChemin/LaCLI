@@ -165,6 +165,17 @@ async function* streamAnthropic(cfg, { messages, tools, signal }) {
     if (json.type === 'error') throw new LLMError(json.error?.message || 'anthropic error');
     if (json.type === 'content_block_start' && json.content_block?.type === 'tool_use') {
       currentTool = { id: json.content_block.id, name: json.content_block.name, args: '' };
+    } else if (json.type === 'message_start' && json.message?.usage) {
+      // The prompt size arrives here, before any text: cached or not, all of
+      // it sits in the context window, so count every input field.
+      const u = json.message.usage;
+      yield {
+        type: 'usage',
+        usage: {
+          prompt_tokens: (u.input_tokens || 0) + (u.cache_read_input_tokens || 0)
+            + (u.cache_creation_input_tokens || 0),
+        },
+      };
     } else if (json.type === 'content_block_delta') {
       const d = json.delta;
       if (d?.type === 'text_delta' && d.text) yield { type: 'text', text: d.text };

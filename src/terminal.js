@@ -119,6 +119,9 @@ export class Terminal {
       case '\x0c': return 'ctrl-l';
       case '\x15': return 'ctrl-u';
       case '\x0b': return 'ctrl-k';
+      case '\x10': return 'ctrl-p';
+      case '\x14': return 'ctrl-t';
+      case '\x19': return 'ctrl-y';
       case '\x01': return 'home';
       case '\x05': return 'end';
       case '\x02': return 'word-left';
@@ -318,9 +321,14 @@ export class LineEditor {
   acceptCompletion() {
     if (!this.completion) return false;
     const item = this.completion.items[this.completion.index];
-    if (item?.insert !== undefined) {
-      this.value = item.insert;
-      this.cursor = this.value.length;
+    if (!item) return false;
+    if (item.insert !== undefined) {
+      // Word-aware replacement: complements may target just the token under
+      // the cursor (matchStart..matchEnd); slash completion replaces the line.
+      const start = item.matchStart ?? 0;
+      const end = item.matchEnd ?? this.value.length;
+      this.value = this.value.slice(0, start) + item.insert + this.value.slice(end);
+      this.cursor = start + item.insert.length;
     }
     this.completion = null;
     return true;

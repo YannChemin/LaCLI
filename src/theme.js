@@ -452,6 +452,11 @@ export const CONFIG_DIR = process.env.XDG_CONFIG_HOME
 
 export const CONFIG_PATH = join(CONFIG_DIR, 'config.json');
 
+// Remembered "always allow" approvals live beside the hand-written config, in a
+// file the program owns (goose keeps permission.yaml separate for the same
+// reason: a machine-written grant list must never clobber a user's settings).
+export const PERMISSIONS_PATH = join(CONFIG_DIR, 'permissions.json');
+
 export function loadConfigFile() {
   try {
     if (!existsSync(CONFIG_PATH)) return {};

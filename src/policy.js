@@ -1,0 +1,700 @@
+// ---------------------------------------------------------------------------
+// Approval policy: named modes + a rule table.
+//
+// The design is a synthesis of three terminal agents' policies, read from
+// their sources (opencode, aider, goose) — see README.md "Approval modes".
+//
+//  * opencode  a rule is { action, resource, effect } with effect in
+//              allow | ask | deny, matched with `*`/`?` globs, LAST MATCH WINS
+//              over an ordered array, and NO MATCH MEANS ASK (fail closed).
+//              Saved "always allow" approvals are a *fallback* layer: they can
+//              settle an `ask` but never undo an authored `allow` or `deny`.
+//              A request carries the `save` patterns that "always" would grant;
+//              no save patterns means no "always" button.
+//  * goose     exactly three postures (auto | approve | smart_approve); human
+//              decisions (user bucket) outrank inferred ones (smart_approve
+//              bucket); unknown things default to needs-approval; a security
+//              layer can demand approval even in auto mode.
+//  * aider     every confirmation defaults to YES, and exactly one thing is
+//              exempt from --yes-always: a shell command the model proposed
+//              (explicit_yes_required). Plus "don't ask again" per subject.
+//
+// LaCLI's three layers, in charge:
+//   floor      threat patterns that demand an explicit human yes in every
+//              mode but `yolo` (goose security inspector, aider explicit yes)
+//   authored   mode defaults + user config rules, last match wins (opencode)
+//   fallback   remembered "always allow" grants, then the read-only
+//              classifier — each settles `ask` only, human grants first
+//              (goose user > smart_approve)
+// ---------------------------------------------------------------------------
+
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, relative, resolve as resolvePath, sep } from 'node:path';
+import { isReadOnlyBash, commandSegments } from './approval.js';
+
+// ---------------------------------------------------------------------------
+// Matcher — opencode packages/core/src/util/wildcard.ts
+// ---------------------------------------------------------------------------
+
+/** `*` spans anything (including `/`), `?` is one char, everything else literal.
+ *  A trailing " *" also matches the bare prefix, so `git status *` matches
+ *  plain `git status`. Anchored: a pattern must match the whole resource. */
+export function match(input, pattern) {
+  const normalized = String(input).replaceAll('\\', '/');
+  let escaped = String(pattern)
+    .replaceAll('\\', '/')
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  if (escaped.endsWith(' .*')) escaped = escaped.slice(0, -3) + '( .*)?';
+  return new RegExp('^' + escaped + '$', 's').test(normalized);
+}
+
+// ---------------------------------------------------------------------------
+// Rules: accept a verbose array or a friendly object, keep author order
+// ---------------------------------------------------------------------------
+
+const EFFECTS = new Set(['allow', 'ask', 'deny']);
+
+/** Rules for one action: `"ask"` | `"rm *"` | `{ "git *": "allow" }` |
+ *  `["rm *", "dd *"]` | `[{ resource, effect }]`. Arrays and objects keep
+ *  author order, because order is policy under last-match-wins. */
+export function expandActionRules(action, value) {
+  const rules = [];
+  if (value == null) return rules;
+  if (typeof value === 'string') {
+    // A bare effect applies to everything; a bare string inside an array is a
+    // pattern that asks.
+    if (EFFECTS.has(value)) return [{ action, resource: '*', effect: value }];
+    return [{ action, resource: value, effect: 'ask' }];
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) rules.push(...expandActionRules(action, item));
+    return rules;
+  }
+  if (typeof value === 'object') {
+    for (const [key, val] of Object.entries(value)) {
+      if (EFFECTS.has(String(val))) {
+        rules.push({ action, resource: key, effect: String(val) });
+      } else if (val && typeof val === 'object') {
+        rules.push(...expandActionRules(action, val));
+      } else if (typeof val === 'string') {
+        rules.push({ action, resource: key, effect: 'ask' });
+      }
+    }
+  }
+  return rules;
+}
+
+/** Top level `permissions` / `deny` / `ask` config: keys name actions (or `*`). */
+export function expandPermissions(input) {
+  if (input == null) return [];
+  if (typeof input === 'string') {
+    return EFFECTS.has(input)
+      ? [{ action: '*', resource: '*', effect: input }]
+      : [{ action: '*', resource: input, effect: 'ask' }];
+  }
+  if (Array.isArray(input)) {
+    // Verbose form: [{ action, resource, effect }, ...]
+    const out = [];
+    for (const r of input) {
+      if (!r || typeof r !== 'object') continue;
+      const effect = String(r.effect || '');
+      if (!EFFECTS.has(effect)) continue;
+      out.push({
+        action: String(r.action ?? '*'),
+        resource: String(r.resource ?? '*'),
+        effect,
+      });
+    }
+    return out;
+  }
+  if (typeof input === 'object') {
+    const out = [];
+    for (const [action, value] of Object.entries(input)) {
+      out.push(...expandActionRules(action, value));
+    }
+    return out;
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// Modes — the posture each tool starts from
+// ---------------------------------------------------------------------------
+
+const ALL_ASK = [{ action: '*', resource: '*', effect: 'ask' }];
+const READS = ['read', 'glob', 'grep', 'mcp_servers', 'mcp_tools'];
+
+export const MODES = [
+  {
+    // opencode plan mode (`edit: * : deny`) + aider's ask/help coders, which
+    // are structurally incapable of writing. Nothing is ever prompted: an ask
+    // becomes a deny, so the model is steered to propose instead of do.
+    name: 'plan',
+    label: 'plan',
+    note: 'read and inspect freely, never change anything (asks become denials)',
+    rules: [
+      { action: '*', resource: '*', effect: 'deny' },
+      ...READS.map((a) => ({ action: a, resource: '*', effect: 'allow' })),
+      { action: 'bash', resource: '*', effect: 'ask' },
+      { action: 'mcp_call', resource: '*', effect: 'ask' },
+    ],
+    infer: true,
+    noAsk: true,
+  },
+  {
+    // goose GooseMode::Approve ("Ask before every tool call"), including its
+    // deliberate ignoring of read-only annotations and cached judgements.
+    name: 'ask',
+    label: 'ask',
+    note: 'confirm every tool call, reads included',
+    rules: ALL_ASK,
+    infer: false,
+    defaultYes: true, // aider: confirm_ask defaults to yes
+  },
+  {
+    // goose SmartApprove ("ask only for sensitive tool calls"). This is what
+    // LaCLI always did: reading and querying is free, changing things is not.
+    name: 'guarded',
+    label: 'guarded',
+    note: 'default — reads free, writes inside the folder free, anything else asks',
+    rules: [
+      ...READS.map((a) => ({ action: a, resource: '*', effect: 'allow' })),
+      ...ALL_ASK,
+    ],
+    infer: true,
+  },
+  {
+    // goose Auto + opencode --auto + aider --yes-always. Aider's one exception
+    // survives here: a mutating shell command still wants a human.
+    name: 'auto',
+    label: 'auto',
+    note: 'act without asking, except mutating shell commands and flagged risks',
+    rules: [
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: 'bash', resource: '*', effect: 'ask' },
+    ],
+    infer: true,
+  },
+  {
+    // opencode --dangerously-skip-permissions: no prompts, no floor. The
+    // transcript still records what the floor would have flagged.
+    name: 'yolo',
+    label: 'yolo',
+    note: 'no prompts at all, including the risk floor — not a default, by design',
+    rules: [{ action: '*', resource: '*', effect: 'allow' }],
+    infer: false,
+    noFloor: true,
+  },
+];
+
+// goose keeps `chat` as a deserialising alias for Approve; LaCLI aliases the
+// words the other three agents already use.
+export const MODE_ALIASES = {
+  smart_approve: 'guarded',
+  smart: 'guarded',
+  default: 'guarded',
+  approve: 'ask',
+  chat: 'ask',
+  manual: 'ask',
+  review: 'ask',
+  autonomous: 'auto',
+  never_ask: 'auto',
+  autoapprove: 'auto',
+  'auto-approve': 'auto',
+  yes: 'auto',
+  'yes-always': 'auto',
+  readonly: 'plan',
+  'read-only': 'plan',
+  bypass: 'yolo',
+  'dangerously-skip-permissions': 'yolo',
+  full: 'yolo',
+};
+
+export const DEFAULT_MODE = 'guarded';
+
+export function modeNamed(input) {
+  const raw = String(input || '').trim().toLowerCase();
+  if (!raw) return null;
+  const name = MODE_ALIASES[raw] || raw;
+  return MODES.find((m) => m.name === name) || null;
+}
+
+// ---------------------------------------------------------------------------
+// The risk floor — never silently allowed (except by yolo)
+//
+// goose security/patterns.rs THREAT_PATTERNS (RiskLevel + a message), aider
+// explicit_yes_required, opencode metadata.required ("survives every auto
+// mode"). Kept deliberately short: the classifier in approval.js does the
+// read-only reasoning, this only names what must never run unnoticed.
+// ---------------------------------------------------------------------------
+
+export const FLOOR = [
+  [/(^|[\s;|&(])rm(\s+-[a-zA-Z]+)*\s+(-[a-zA-Z]*[rf-]|.*\s)--?(no-preserve-root|recursive).*\s\/(\s|$)/, 'recursive delete from root'],
+  [/(^|[\s;|&(])rm(\s+-[a-zA-Z]+)*\s+(-[a-zA-Z]+\s+)*(\/|~|\$HOME|\$\/)(\s|$)/, 'delete of a home or root path'],
+  [/\brm\s+(-[a-zA-Z]+\s+)*-\w*[rf]\w*\s+\/home\b/, 'recursive delete under /home'],
+  [/(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|c)?sh\b/, 'remote script piped into a shell'],
+  [/\bdd\b[^|;&]*\bof=\/dev\//, 'raw write to a block device'],
+  [/\b(mkfs(\.\w+)?|fdisk|parted|sgdisk|wipefs)\b[^|;&]*\/dev\//, 'partition or filesystem rewrite'],
+  [/:\(\)\s*\{.*\|.*\};\s*:/, 'fork bomb'],
+  [/\bchmod\b[^|;&]*(-R\s+)?[0-7]*777[^\d]*\s+\/(\s|$)/, 'world-writable root'],
+  [/\b(chown|chgrp)\b[^|;&]*-R[^|;&]*\s+\/(\s|$)/, 'recursive ownership change from root'],
+  [/(^|[\s;|&(])sudo\b/, 'privilege escalation (sudo)'],
+  [/\bgit\s+push\b.*(?:--force(?:-with-lease)?|--no-verify|\s-f(\s|$))/, 'forced or hook-skipping git push'],
+  [/\bgit\s+(reset\s+--hard|clean\s+-[a-zA-Z]*f)/, 'discarding uncommitted work'],
+  [/\bDROP\s+(TABLE|DATABASE)\b/i, 'SQL drop'],
+  [/\b(truncate|delete\s+from)\b.*\bwhere\s+1\s*=\s*1\b/i, 'SQL mass delete'],
+  [/\b(shutdown|reboot|poweroff|halt)\b/, 'stopping the machine'],
+  [/\bcrontab\b.*\s-r\b|\bsystemctl\s+(disable|mask|stop)\b/, 'disabling system services or jobs'],
+];
+
+/** The floor finding for a shell command, or null. */
+export function floorHit(command) {
+  const text = String(command || '');
+  for (const [re, why] of FLOOR) if (re.test(text)) return why;
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Resources and save patterns — what a rule matches, what "always" grants
+// ---------------------------------------------------------------------------
+
+/** Opaque shell (substitution, redirection, unbalanced quoting): no rule can
+ *  describe it, so it can never be saved as an approval (opencode
+ *  shell/permissions.ts unanalyzable branch). */
+export const OPAQUE = '<opaque command>';
+
+function bashResources(command) {
+  const segs = commandSegments(command);
+  if (!segs) return { resources: [OPAQUE], opaque: true };
+  return { resources: segs, opaque: false };
+}
+
+// opencode shell/parse.ts: a prefix names what a command *does*, so
+// `docker ps -a` approves `docker ps`, not all of docker.
+const TWO_WORD = new Set([
+  'git', 'docker', 'podman', 'kubectl', 'helm', 'npm', 'npx', 'pnpm', 'yarn',
+  'pip', 'pip3', 'uv', 'cargo', 'go', 'make', 'cmake', 'brew', 'apt',
+  'apt-get', 'dpkg', 'snap', 'flatpak', 'sqlite3', 'tar',
+]);
+const THREE_WORD = new Set(['aws', 'az', 'doctl', 'gcloud', 'gh', 'sfdx', 'eksctl', 'terraform']);
+const THREE_PAIR = new Set([
+  'git remote', 'git stash', 'git config', 'docker compose', 'docker system',
+  'kubectl config', 'npm run', 'cargo run', 'docker network', 'docker volume',
+]);
+
+/** The patterns an "always allow" answer writes for one subcommand. A bare
+ *  command still gets a wildcard: the trailing " *" also matches the bare form,
+ *  so one answer covers `ls` and `ls -la` alike. */
+export function commandSavePattern(segment) {
+  const tokens = String(segment).trim().split(/\s+/);
+  const head = tokens[0] || '';
+  if (!/^[\w.+/~-]+$/.test(head)) return `${head} *`;
+  if (tokens.length > 2 && THREE_PAIR.has(`${head} ${tokens[1]}`)) {
+    return `${tokens.slice(0, 3).join(' ')} *`;
+  }
+  if (THREE_WORD.has(head) && tokens.length > 2) return `${tokens.slice(0, 3).join(' ')} *`;
+  if (TWO_WORD.has(head) && tokens.length > 1) return `${tokens.slice(0, 2).join(' ')} *`;
+  return `${head} *`;
+}
+
+/** Path-ish resource, relative to cwd when it is inside (opencode keeps
+ *  project-relative resources so a rule survives a moved checkout). */
+function pathResource(path, cwd) {
+  const target = resolvePath(cwd || process.cwd(), String(path || ''));
+  const rel = relative(cwd || process.cwd(), target);
+  const inside = rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !rel.startsWith('../'));
+  return { resource: inside ? rel || '.' : target, inside, target };
+}
+
+/** The folder a path lives in (`''` when it is the launch folder itself). */
+function parentDir(resource) {
+  const text = String(resource || '');
+  const cut = text.lastIndexOf('/');
+  return cut > 0 ? text.slice(0, cut) : '';
+}
+
+/** The patterns an "always allow" on a read or a search answers with: the
+ *  folder itself and everything under it. Nothing is offered for the launch
+ *  folder as a whole, because `*` would reach outside it too; scope a
+ *  subfolder, or write the rule in config.json. */
+function dirScope(dir) {
+  if (!dir || dir === '.') return [];
+  return [dir, `${dir}/*`];
+}
+
+/** What to check, and what "always" would grant, for one tool call. */
+export function requestFor(action, args = {}, cwd = process.cwd()) {
+  switch (action) {
+    case 'bash': {
+      const { resources, opaque } = bashResources(args.command);
+      return {
+        resources,
+        opaque,
+        save: opaque ? [] : resources.map((r) => commandSavePattern(r)),
+        command: String(args.command || ''),
+      };
+    }
+    case 'write':
+    case 'edit': {
+      const { resource, inside } = pathResource(args.path, cwd);
+      return {
+        resources: [resource],
+        opaque: false,
+        // Grant the one file, not the tool: an exact path has no wildcard, so
+        // it only ever matches itself. Goose pins a remembered write approval
+        // to the verified destination rather than allowing `edit` everywhere.
+        save: [resource],
+        inside,
+      };
+    }
+    case 'read': {
+      const { resource } = pathResource(args.path, cwd);
+      return { resources: [resource], opaque: false, save: dirScope(parentDir(resource)) };
+    }
+    case 'mcp_call': {
+      const tool = `${args.server || ''}:${args.tool || ''}`;
+      return { resources: [tool], opaque: false, save: [`${args.server || ''}:*`] };
+    }
+    case 'glob':
+    case 'grep': {
+      // The resource is the search scope, which is a folder: remember the
+      // folder itself and everything under it, so the next search there is
+      // covered either way.
+      const { resource } = pathResource(String(args.path || '.'), cwd);
+      return { resources: [resource], opaque: false, save: dirScope(resource) };
+    }
+    default:
+      return { resources: ['*'], opaque: false, save: [] };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Inference — the classifier layer. Settles `ask` only, never denies.
+// ---------------------------------------------------------------------------
+
+const MCP_MUTATING = /(^|_)(store|remember|write|delete|remove|unlink|link|set|put|create|update|install|exec|run)($|_)/i;
+const MCP_READONLY_SERVERS = new Set(['grassgis', 'debtool', 'geovision', 'xerj']);
+
+/** True when the classifier considers this call evidence-wise read-only or
+ *  already inside the sandbox the user launched in. */
+export function inferredAllow(action, args = {}, cwd = process.cwd(), request = null) {
+  switch (action) {
+    case 'read':
+    case 'glob':
+    case 'grep':
+    case 'mcp_servers':
+    case 'mcp_tools':
+      return true;
+    case 'bash': {
+      const command = String(args.command || '');
+      // A compound command is only as safe as its riskiest segment: every
+      // extracted segment must pass on its own (opencode checks per subcommand).
+      if (!isReadOnlyBash(command)) return false;
+      if (request && request.opaque) return false;
+      return true;
+    }
+    case 'write':
+    case 'edit':
+      return Boolean(request && request.inside);
+    case 'mcp_call': {
+      const server = String(args.server || '');
+      return MCP_READONLY_SERVERS.has(server) && !MCP_MUTATING.test(String(args.tool || ''));
+    }
+    default:
+      return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Remembered grants ("always allow") — human decisions, authoritative over
+// inference, powerless against an authored deny (opencode savedPolicy fallback,
+// goose user bucket). Lives beside the config, not inside it, so a config file
+// stays hand-editable and a corrupt grants file can never reset silently.
+// ---------------------------------------------------------------------------
+
+export class Grants {
+  constructor(store) {
+    this.store = store; // { load(), save(json) }
+    this.entries = [];
+    this.corrupt = false;
+    this.reload();
+  }
+
+  reload() {
+    const res = this.store.load();
+    // Never silently reset a corrupt grants file (goose panics; LaCLI keeps the
+    // file untouched, runs with no grants, and tells the user where it is).
+    if (res && res.corrupt) {
+      this.corrupt = true;
+      this.entries = [];
+      return;
+    }
+    this.corrupt = false;
+    const list = (res && res.permissions) || [];
+    this.entries = list
+      .filter((r) => r && typeof r === 'object' && EFFECTS.has(String(r.effect)) && r.action)
+      .map((r) => ({
+        action: String(r.action),
+        resource: String(r.resource || '*'),
+        effect: String(r.effect),
+      }));
+  }
+
+  rules() {
+    return this.entries;
+  }
+
+  /** Add one grant per save pattern; duplicates are ignored (opencode
+   *  onConflictDoNothing). */
+  add(action, patterns) {
+    const added = [];
+    for (const resource of patterns || []) {
+      if (!resource || resource === OPAQUE) continue;
+      const entry = { action: String(action), resource: String(resource), effect: 'allow' };
+      if (this.entries.some((e) => e.action === entry.action && e.resource === entry.resource)) continue;
+      this.entries.push(entry);
+      added.push(entry);
+    }
+    if (added.length) this.store.save({ permissions: this.entries });
+    return added;
+  }
+
+  remove(action, resource) {
+    const before = this.entries.length;
+    this.entries = this.entries.filter((e) => !(e.action === action && e.resource === resource));
+    if (this.entries.length !== before) this.store.save({ permissions: this.entries });
+    return before !== this.entries.length;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Grants file store: ~/.config/lacli/permissions.json
+//
+// Separate from config.json on purpose: remembered approvals are machine-
+// written and grow, and keeping them out of the hand-edited config means a
+// stray "always" cannot clobber a user's provider settings. Writes go through a
+// temp file + rename (goose write_permission_map: atomic rename under lock).
+// ---------------------------------------------------------------------------
+
+export function grantsStore(file) {
+  return {
+    file,
+    load() {
+      let raw;
+      try {
+        if (!existsSync(file)) return { permissions: [] };
+        raw = readFileSync(file, 'utf8');
+      } catch {
+        return { permissions: [] };
+      }
+      try {
+        const parsed = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+        return Array.isArray(parsed) ? { permissions: parsed } : parsed;
+      } catch {
+        return { corrupt: true, permissions: [] };
+      }
+    },
+    save(json) {
+      try {
+        mkdirSync(dirname(file), { recursive: true });
+        const tmp = `${file}.tmp-${process.pid}`;
+        writeFileSync(tmp, JSON.stringify(json, null, 2) + '\n', 'utf8');
+        renameSync(tmp, file);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The policy
+// ---------------------------------------------------------------------------
+
+export class Policy {
+  /**
+   * @param opts.mode       mode name or alias
+   * @param opts.rules      authored config rules (already expanded)
+   * @param opts.grants     Grants instance (may be null)
+   * @param opts.cwd        launch folder, for write containment
+   * @param opts.interactive false when nobody can answer a prompt
+   * @param opts.repeatLimit identical-call streak that forces a confirmation
+   */
+  constructor(opts = {}) {
+    this.mode = modeNamed(opts.mode) || modeNamed(DEFAULT_MODE);
+    this.rules = Array.isArray(opts.rules) ? opts.rules : [];
+    this.grants = null;
+    if (opts.grants) {
+      // Accept a Grants instance or a bare store ({ load, save }) for tests.
+      this.grants = typeof opts.grants.rules === 'function' ? opts.grants : new Grants(opts.grants);
+    }
+    this.cwd = opts.cwd || process.cwd();
+    this.interactive = opts.interactive !== false;
+    this.repeatLimit = opts.repeatLimit == null ? 3 : opts.repeatLimit;
+    this._recent = [];
+    this.skippedTurn = false; // aider ConfirmGroup: "(S)kip all" for this turn
+    this.lastWaived = null;   // floor finding overridden by yolo, for the transcript
+  }
+
+  setMode(name) {
+    const mode = modeNamed(name);
+    if (!mode) throw new Error(`unknown mode: ${name}`);
+    this.mode = mode;
+    return mode;
+  }
+
+  /** Authored layer: mode defaults, then config rules (later wins). */
+  authoredRules() {
+    return [...this.mode.rules, ...this.rules];
+  }
+
+  /** Last matching authored rule for one resource, or undefined. */
+  matchAuthored(action, resource) {
+    return this.authoredRules().findLast(
+      (r) => match(action, r.action) && match(resource, r.resource),
+    );
+  }
+
+  /** Combine per-resource effects: deny > ask > allow (opencode evaluateAll). */
+  static combine(effects) {
+    if (effects.includes('deny')) return 'deny';
+    if (effects.includes('ask')) return 'ask';
+    return 'allow';
+  }
+
+  /** Authored verdict across all resources of a request. */
+  evaluate(action, resources) {
+    const per = resources.map((res) => this.matchAuthored(action, res));
+    const effects = per.map((r) => (r ? r.effect : 'ask')); // no match ⇒ ask
+    return { effect: Policy.combine(effects), rules: per };
+  }
+
+  /** True when every resource is denied: the tool is hidden from the model
+   *  (opencode isActionDenied, used for tool discovery). */
+  isDenied(action) {
+    const probe = this.evaluate(action, ['*']);
+    return probe.effect === 'deny';
+  }
+
+  /** Tools the model may be offered at all. */
+  visibleTools(defs) {
+    return defs.filter((d) => !this.isDenied(d.name));
+  }
+
+  /** Whether a silently-allowed call is worth watching for a loop: never in
+   *  `yolo`, whose whole promise is that nothing will interrupt. */
+  watchesRepeats() {
+    return !this.mode.noFloor && this.repeatLimit > 0;
+  }
+
+  /** Repeated identical call (goose RepetitionInspector, opencode V1 doom_loop). */
+  noteRepeat(key) {
+    this._recent.push(key);
+    if (this._recent.length > 8) this._recent.shift();
+    if (!this.repeatLimit) return false;
+    const n = this.repeatLimit;
+    if (this._recent.length < n) return false;
+    return this._recent.slice(-n).every((k) => k === key);
+  }
+
+  resetTurn() {
+    this.skippedTurn = false;
+    this._recent = [];
+  }
+
+  /**
+   * Full decision for one tool call.
+   * @returns {{ action, resources, effect, required, save, reason, opaque }}
+   */
+  decide(action, args = {}) {
+    const request = requestFor(action, args, this.cwd);
+    const { resources, opaque, save } = request;
+
+    // 1. floor — computed even in `yolo`, so the transcript can say what was
+    //    stepped over rather than pretending the command looked harmless.
+    let floor = null;
+    if (action === 'bash') floor = floorHit(request.command);
+
+    const base = this.evaluate(action, resources);
+    let effect = base.effect;
+    let reason = base.rules.find(Boolean) ? null : 'no rule matched';
+
+    // 2. fallback layers: they may only settle `ask` (never undo allow/deny).
+    if (effect === 'ask') {
+      if (this.grants) {
+        const granted = resources.every((res) => this.grants.rules().some(
+          (g) => g.effect === 'allow' && match(action, g.action) && match(res, g.resource),
+        ));
+        if (granted) { effect = 'allow'; reason = 'remembered'; }
+      }
+      if (effect === 'ask' && this.mode.infer && inferredAllow(action, args, this.cwd, request)) {
+        effect = 'allow';
+        reason = 'read-only';
+      }
+    }
+
+    // 3. the floor upgrades an allow to a confirmation that cannot be waived
+    //    by a blanket mode; only `yolo` steps over it (recorded, not silent).
+    //    A denial always stands: the floor demands a human, and "the user said
+    //    never" is already a human answer (opencode checks deny before anything
+    //    else can influence it).
+    let required = false;
+    if (floor && effect !== 'deny') {
+      if (this.mode.noFloor) this.lastWaived = floor;
+      else { effect = 'ask'; required = true; reason = floor; }
+    }
+
+    // 4. a mode that never leaves an ask standing (plan: proposes, does not do).
+    if (effect === 'ask' && this.mode.noAsk) {
+      effect = 'deny';
+      required = false;
+      reason = reason && reason !== 'read-only' ? reason : `${this.mode.label} mode does not change things`;
+    }
+
+    // 5. nobody to ask, or the human already declined the rest of this turn:
+    //    an ask becomes a denial rather than hanging (opencode Unattended:
+    //    "needs approval, and nobody is present to give it"; goose refuses to
+    //    run an approval-requiring session non-interactively at all).
+    let unattended = false;
+    let skipped = false;
+    if (effect === 'ask' && !this.interactive) {
+      effect = 'deny';
+      required = false;
+      unattended = true;
+      reason = 'needs approval, and nobody is present to give it';
+    } else if (effect === 'ask' && this.skippedTurn) {
+      effect = 'deny';
+      required = false;
+      skipped = true;
+      reason = 'you skipped the rest of this turn';
+    }
+
+    // "always allow" is only offered when there is something safe to grant
+    // (opencode: no save patterns ⇒ no always button; goose hides it behind a
+    // security alert).
+    const canSave = !opaque && !required && save.length > 0 && effect === 'ask';
+
+    return {
+      action,
+      resources,
+      opaque,
+      effect,
+      required,
+      reason,
+      unattended,
+      skipped,
+      save: canSave ? save : [],
+      saveShown: save.length > 0 && !opaque,
+      key: `${action} ${resources.join(' ')}`,
+    };
+  }
+
+  /** Persist an "always allow" answer for a decision. */
+  remember(decision) {
+    if (!this.grants || !decision.save.length) return [];
+    return this.grants.add(decision.action, decision.save);
+  }
+}

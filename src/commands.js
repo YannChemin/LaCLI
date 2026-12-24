@@ -2,6 +2,14 @@
 // Slash commands. All start with "/". Kept small on purpose — zen.
 // ---------------------------------------------------------------------------
 
+import { READONLY_COMMANDS, GIT_READ_SUBCOMMANDS } from './approval.js';
+import { MODES } from './policy.js';
+
+// Greenlisted read-only command names (sorted) and their one-line descriptions.
+const CMD_NAMES = READONLY_COMMANDS.map(([name]) => name).sort();
+const CMD_DESC = new Map(READONLY_COMMANDS);
+const GIT_SUBS = [...GIT_READ_SUBCOMMANDS].sort();
+
 export function buildCommands(app) {
   const cmds = [
     {
@@ -36,8 +44,13 @@ export function buildCommands(app) {
     },
     {
       name: 'compact',
-      description: 'summarize and shrink conversation history',
-      run: () => app.cmdCompact(),
+      description: 'summarize conversation history  [/compact on|off]',
+      run: (args) => app.cmdCompact(args),
+    },
+    {
+      name: 'context',
+      description: 'how full the model context window is',
+      run: () => app.cmdCompactInfo(),
     },
     {
       name: 'save',
@@ -45,8 +58,18 @@ export function buildCommands(app) {
       run: (args) => app.cmdSave(args),
     },
     {
+      name: 'mode',
+      description: 'approval mode: plan | ask | guarded | auto | yolo  [/mode <name>]',
+      run: (args) => app.cmdMode(args),
+    },
+    {
+      name: 'permissions',
+      description: 'show the approval rules and remembered grants  [/permissions clear]',
+      run: (args) => app.cmdPermissions(args),
+    },
+    {
       name: 'approve',
-      description: 'toggle auto-approve of tool actions',
+      description: 'toggle auto-approve of tool actions (shorthand for /mode auto)',
       run: () => app.cmdApprove(),
     },
     {
@@ -58,6 +81,11 @@ export function buildCommands(app) {
       name: 'mouse',
       description: 'toggle mouse capture (off = native text selection)',
       run: (args) => app.cmdMouse(args),
+    },
+    {
+      name: 'details',
+      description: 'roll up / expand tool output  [/details on|off|last]',
+      run: (args) => app.cmdDetails(args),
     },
     {
       name: 'mcp',
@@ -111,6 +139,73 @@ export function slashCompleter(commands) {
           description: c.description,
         }));
     }
+    // Second word: the mode names, so the postures are discoverable without
+    // reading the manual (goose surfaces them the same way in its picker).
+    if (parts.length === 2 && parts[0] === 'mode') {
+      const prefix = parts[1].toLowerCase();
+      return MODES
+        .filter((m) => m.name.startsWith(prefix) && m.name !== prefix)
+        .map((m) => ({
+          label: m.name,
+          insert: `/mode ${m.name}`,
+          description: m.note,
+        }));
+    }
+    if (parts.length === 2 && parts[0] === 'permissions') {
+      return ['clear']
+        .filter((s) => s.startsWith(parts[1].toLowerCase()) && s !== parts[1].toLowerCase())
+        .map((s) => ({ label: s, insert: `/permissions ${s}`, description: 'drop remembered grants' }));
+    }
     return [];
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Bash command completion. Offers the greenlisted read-only tools (and read
+// git subcommands) as the user types the first word of a command, so the
+// auto-approved toolset is discoverable and one Tab away. Enabled by default;
+// slash commands take precedence and natural-language lines stay untouched
+// (a word only completes when it is a >=2-char prefix of a command name).
+// ---------------------------------------------------------------------------
+export function bashCompleter() {
+  return (value, cursor = value.length) => {
+    if (typeof value !== 'string' || value.startsWith('/')) return [];
+    cursor = Math.max(0, Math.min(cursor, value.length));
+
+    // Locate the whitespace-delimited token that contains the cursor.
+    let start = cursor;
+    while (start > 0 && !/\s/.test(value[start - 1])) start -= 1;
+    let end = cursor;
+    while (end < value.length && !/\s/.test(value[end])) end += 1;
+    const word = value.slice(start, end);
+    const leading = value.slice(0, start).trim();
+
+    // Not at the start of the line: only `git <sub>` is completed further.
+    if (leading) {
+      const lead = leading.split(/\s+/);
+      if (lead[0] !== 'git' || lead.length !== 1 || word.length < 1) return [];
+      return GIT_SUBS
+        .filter((s) => s.startsWith(word) && s !== word)
+        .map((s) => ({
+          label: s,
+          insert: `${s} `,
+          matchStart: start,
+          matchEnd: end,
+          description: 'git read subcommand',
+        }));
+    }
+
+    // Command position: complete the first word from the greenlist. Two-char
+    // minimum keeps natural-language typing free of completion noise.
+    if (word.length < 2) return [];
+    return CMD_NAMES
+      .filter((n) => n.startsWith(word) && n !== word)
+      .map((n) => ({
+        label: n,
+        insert: `${n} `,
+        matchStart: start,
+        matchEnd: end,
+        description: CMD_DESC.get(n) || '',
+      }));
   };
 }

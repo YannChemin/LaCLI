@@ -36,14 +36,19 @@ src/theme.js          palettes (dark/light), truecolor SGR helpers
                       (paint/fg/bg), GNOME theme detection + live watch via
                       `gsettings monitor`
 src/config.js         Config (user config ~/.config/lacli/config.json, env
-                      overrides) + PROVIDERS registry (ollama, blablador,
-                      openai, anthropic, mistral)
+                      overrides) + PROVIDERS registry (ollama, openai,
+                      anthropic, mistral, custom); private endpoints merge
+                      in from config "providers"
 src/llm.js            chatStream(): SSE streaming for openai/ollama/anthropic,
                       non-streaming fallback, tool-call accumulation,
                       LLMError
 src/tools.js          TOOL_DEFS (JSON schemas) + runTool() implementing
                       read/write/edit/bash/glob/grep with size caps
 src/commands.js       slash-command registry (buildCommands) + completions
+                      (slashCompleter + bashCompleter over the read-only greenlist)
+src/approval.js       read-only bash classifier + READONLY_COMMANDS greenlist
+src/policy.js         approval engine: modes, {action,resource,effect} rules,
+                      remembered grants, risk floor, decision pipeline (Policy.decide)
 test/core.test.js     unit tests (node:test, zero deps) — run with `npm test`
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen
@@ -65,13 +70,16 @@ There is no `src/agent.js`; the agent loop lives in `App.turn()` /
    `LineEditor` mutates → `App.refreshPrompt()` → `Renderer.setPrompt`.
 4. On Enter: `/…` → `runCommand`; otherwise the text is appended to the
    transcript and `this.messages`, then `agentLoop()` runs up to 24 turns:
-   `turn()` streams one completion; if it contains tool calls, each is
-   confirmed (y/N, or auto-approved), executed via `runTool`, the output is
-   pushed back as a `role:'tool'` message, and the next turn continues.
+   `turn()` streams one completion (offering only the tools the active mode
+   has not denied); if it contains tool calls, each goes through
+   `Policy.decide` → `allow` runs, `ask` opens the modal, `deny` is refused
+   without asking — then `runTool`, output pushed back as a `role:'tool'`
+   message, next turn continues.
 5. `Renderer.draw()` is called after *every* state change. It repaints the
-   transcript incrementally (only lines not yet drawn), then places busy
-   line, streamed text, completion popup, wrapped prompt, and status line,
-   and finally parks the hardware cursor on the prompt's edit position.
+   whole transcript viewport (one `moveTo` + `clearLine` + write per row),
+   then places streamed text, busy line, completion popup, separator,
+   wrapped prompt, and status line, and finally parks the hardware cursor
+   on the prompt's edit position.
 
 ## Renderer invariants (break these = visual corruption)
 
@@ -82,15 +90,24 @@ everything. These are the traps that have already bitten once:
   `promptStart` where the prompt block is actually placed and uses it for
   the caret. The old code recomputed the row after the clear-below loop and
   put the caret at the screen bottom while the text sat at the top.
-- **Never do a blanket `clearLine` at the start of `draw()`.** The transcript
-  loop only rewrites lines `>= this._drawn`; a blanket clear erases row 1 on
-  every repaint. Every row is cleared just before it is written instead.
-- **Any line longer than `width` must be wrapped or hard-split.** A line
-  wider than the terminal wraps past the last row on real terminals and
-  desyncs all absolute cursor math. `wrapAnsi()` word-wraps, `hardSplit()`
-  splits mid-token (URLs, long code) while carrying SGR state onto
-  continuation lines. `wrapAnsi` splits on whitespace only — do not assume
-  it handles long tokens.
+- **Every drawn row must be cleared just before it is written** (`moveTo` +
+  `clearLine` + `write`), so shrink, scroll and stream changes never leave
+  stale rows behind.
+- **Any line longer than `width` must be wrapped or hard-split, and sanitized
+  first.** A line wider than the terminal wraps past the last row on real
+  terminals and scrolls the screen, desyncing all absolute cursor math (the
+  prompt then appears at the top). `sanitizeLine()` expands tabs to 8-column
+  stops, drops `\r`/control chars and any non-SGR escape (raw `cat`/`sed`
+  output can contain cursor-move/erase sequences); `wrapAnsi()` word-wraps,
+  `hardSplit()` splits mid-token while carrying SGR state onto continuation
+  lines. `place()` applies `hardSplit(sanitizeLine(line), width)[0]` as a
+  final guard. `visibleWidth()` sanitizes before measuring width.
+- **Tool output is a collapsible block.** `Renderer.blocks` holds
+  `{type:'raw'}` and `{type:'tool', summary, output, expanded}` entries;
+  `_rebuild()` flattens them into `this.lines`, replacing a rolled-up tool
+  output with a single dim hint line. `setDetails()`, `toggleDetails()`
+  (`ctrl+t` / `/details`) and `toggleLastTool()` (`/details last`) rebuild
+  that view without losing the captured output.
 - **SGR carry-over:** `paint()` always closes with `RESET` (`\x1b[0m`).
   `hardSplit` tracks the active SGR sequences since the last reset and
   re-emits them on continuation chunks. If you add a style primitive that
@@ -127,8 +144,29 @@ feeds `t._dispatch` directly — no pty needed).
 ## Config & providers
 
 - User config: `~/.config/lacli/config.json` (JSON: `provider`, `model`,
-  `theme`, `zen`, `autoApprove`, `providers`). Env overrides: `LACLI_*`
-  (see `config.js`).
+  `theme`, `zen`, `autoApprove`, `autoResume`, `details`, `providers`). Env
+  overrides: `LACLI_*` (see `config.js`); `LACLI_DETAILS=1` starts with tool
+  output expanded.
+- Approval policy (`App.confirmTool` + `src/approval.js`): `read`/`glob`/`grep`,
+  all clearly read-only `bash` (git reads, file/system/data queries, safe
+  inline scripts), and `write`/`edit` inside launch cwd are auto-approved;
+  mutating or shell-executing commands still prompt unless `autoApprove`.
+  `src/approval.js` exports `READONLY_COMMANDS` — the ≈200-entry Debian
+  read-only greenlist (name + one-line description) that `isReadOnlyBash`
+  auto-approves and that drives prompt completion. Per-command guards keep
+  read verbs allowed and write verbs prompting (`tar -t` vs `tar -c`,
+  `docker ps` vs `docker rm`, `dpkg -l` vs `dpkg -i`, `gh pr list` vs
+  `gh pr merge`, `psql -c SELECT` vs `DROP`, `ip link show` vs `set`, …).
+  Ambiguous short flags are no longer blanket-blocked: `grep -o/-w`,
+  `find -o`, `wc -w`, `ping -w`, `curl -w` are read-only; the write meanings
+  of `-o` are caught by the `curl`/`sort` guards.
+- Prompt completion (`src/commands.js`): `slashCompleter` (existing) plus
+  `bashCompleter` — completes the greenlisted read-only tools at the first
+  word (≥2-char prefix, exact match suppressed to avoid natural-language
+  noise) and read `git` subcommands at the second word. Items carry
+  `matchStart`/`matchEnd` so `LineEditor.acceptCompletion` replaces just the
+  token; `App.complete` tries slash first, then bash. `tab` inserts when a
+  single candidate remains, otherwise cycles the highlight.
 - `PROVIDERS` registry in `src/config.js`: each entry has `kind`
   (`'openai' | 'anthropic'`), `baseURL`, `apiKeyEnv` (list), optional
   `apiKeyFile` (list of `~`-expanded paths, used as fallback), `models`
@@ -141,7 +179,7 @@ feeds `t._dispatch` directly — no pty needed).
   built-in registry at `Config` construction. `Config.providers` (merged
   map) is what `/provider` lists — never iterate the raw `PROVIDERS`
   export in app code. Do not add personal/corporate provider entries
-  (e.g. Blablador) to `src/config.js`; the .deb is published as-is.
+  (e.g. a private endpoint) to `src/config.js`; the .deb is published as-is.
 - To add a built-in provider: add an entry to `PROVIDERS`. Model listing:
   `Config.listModels(pid)` hits `<baseURL>/models` for openai-kind
   providers with an empty static list (live auto-detection, e.g. ollama)
@@ -166,7 +204,17 @@ feeds `t._dispatch` directly — no pty needed).
   in `this.messages`. `this.messages` holds only user/assistant/tool turns.
 - Tool results: content is capped at 20 000 chars; bash output at 8 000;
   transcript display at 600 chars (`turn()` truncates the *shown* copy,
-  the full output goes back to the model).
+  the full output goes back to the model). Displayed output is rolled up by
+  default (`appendTool`), with `/details` / `ctrl+t` to expand.
+- Busy indicator: `setBusy(true, 'thinking')` for the agent loop;
+  `confirmTool()` switches it to `setBusy(true, 'asking')` while waiting on
+  the y/N approval listener and restores `'thinking'` on the answer.
+- Key routing: `App.onKey` first bails out while `awaitingApproval` (the
+  approval listener owns every byte, `refreshPrompt()` shows a read-only
+  "waiting for approval" prompt, and the editor draft is restored on the
+  answer). While `running`, all editing keys go to `LineEditor` as usual;
+  only `enter` diverts (pushes the line to `queuedInputs`, drained by
+  `agentLoop()`'s `finally` after the run) and `escape`/`ctrl-c` abort.
 - `/compact` replaces old history with a model-generated summary keeping
   the last 6 messages.
 - Sessions auto-save after every turn to

@@ -9,11 +9,52 @@ import {
   themeFor, paletteFromGnome, paint, fg, bg, mix, RESET, BOLD, DIM, ITALIC,
 } from './theme.js';
 
-const ANSI_LEN = /\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07|\x1b[=>]/g;
 const SGR_RE = /\x1b\[[0-9;]*m/y;
-const OSC_RE = /\x1b\][^\x07]*\x07/y;
-const ESC_RE = /\x1b[=>]/y;
+const CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/y;
+const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/y;
+const ESC_RE = /\x1b[()][0-9A-Za-z]|\x1b[=>]/y;
+const ANSI_LEN = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>]/g;
 const RESET_SGR = '\x1b[0m';
+const CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
+
+/** Make a line safe to place at an absolute row: keep our SGR styles, expand
+ *  tabs to fixed 8-column stops, drop CR / control chars and any embedded
+ *  escape sequences that could move the cursor or scroll the terminal. */
+export function sanitizeLine(line, { keepSgr = true } = {}) {
+  let out = '';
+  let w = 0;
+  let i = 0;
+  while (i < line.length) {
+    let m = null;
+    let sgr = false;
+    for (const re of [SGR_RE, CSI_RE, OSC_RE, ESC_RE]) {
+      re.lastIndex = i;
+      m = re.exec(line);
+      if (m) { sgr = re === SGR_RE; break; }
+    }
+    if (m) {
+      if (keepSgr && sgr) out += m[0];
+      i += m[0].length;
+      continue;
+    }
+    const ch = line[i];
+    if (ch === '\x1b' || ch === '\r') { i++; continue; }
+    if (ch === '\t') {
+      const spaces = 8 - (w % 8);
+      out += ' '.repeat(spaces);
+      w += spaces;
+      i++;
+      continue;
+    }
+    if (CTRL_RE.test(ch)) { i++; continue; }
+    const cp = line.codePointAt(i);
+    const s = String.fromCodePoint(cp);
+    out += s;
+    w += codeWidth(cp);
+    i += s.length;
+  }
+  return out;
+}
 
 function codeWidth(code) {
   return (
@@ -29,8 +70,9 @@ function codeWidth(code) {
 }
 
 export function visibleWidth(s) {
-  // Strip ANSI, then count East-Asian wide chars as 2.
-  const plain = s.replace(ANSI_LEN, '');
+  // Sanitize first (tabs expand to 8-column stops, CR/controls/foreign
+  // escapes vanish), then count East-Asian wide chars as 2.
+  const plain = sanitizeLine(s, { keepSgr: false });
   let w = 0;
   for (const ch of plain) w += codeWidth(ch.codePointAt(0));
   return w;
@@ -52,13 +94,13 @@ function hardSplit(line, width) {
   while (i < line.length) {
     let m = null;
     let isSgr = false;
-    for (const re of [SGR_RE, OSC_RE, ESC_RE]) {
+    for (const re of [SGR_RE, CSI_RE, OSC_RE, ESC_RE]) {
       re.lastIndex = i;
       m = re.exec(line);
       if (m) { isSgr = re === SGR_RE; break; }
     }
     if (m) {
-      cur += m[0];
+      if (isSgr) cur += m[0];
       // Only SGR sequences affect the style carried onto continuation
       // chunks; a reset clears it, anything else stays active.
       if (isSgr) {
@@ -83,7 +125,10 @@ function hardSplit(line, width) {
   return out.length ? out : [''];
 }
 
-function wrapAnsi(line, width) {
+function wrapAnsi(raw, width) {
+  // Sanitize before wrapping: tabs, CR and foreign escape sequences must
+  // never reach the terminal, and our width math must match what is written.
+  const line = sanitizeLine(raw);
   // Word wrapper that keeps ANSI runs intact (we only emit simple SGR);
   // tokens wider than the line are hard-split so nothing can overflow.
   if (visibleWidth(line) <= width) return [line];
@@ -119,11 +164,13 @@ function wrapAnsi(line, width) {
 }
 
 export class Renderer {
-  constructor(term, { palette, onThemeChange } = {}) {
+  constructor(term, { palette, onThemeChange, details = false } = {}) {
     this.term = term;
     this.mode = palette?.name === 'light' ? 'light' : 'dark';
     this.p = palette || paletteFromGnome(this.mode);
-    this.lines = [];        // rendered transcript lines (already wrapped)
+    this.blocks = [];       // structured transcript: {type:'raw'|'tool', ...}
+    this.details = Boolean(details); // show tool output by default?
+    this.lines = [];        // flattened visible transcript lines (wrapped)
     this.promptLines = [];  // current prompt render
     this.busy = false;
     this.busyLabel = '';
@@ -154,17 +201,73 @@ export class Renderer {
    *  the user reads back-history). */
   append(lines, { follow = true } = {}) {
     const width = Math.max(20, this.term.cols - 1);
+    const wrapped = [];
     for (const line of lines) {
-      for (const w of wrapAnsi(line, width)) this.lines.push(w);
+      wrapped.push(...wrapAnsi(line, width));
     }
-    // Safety cap for very long sessions; scroll clamps in draw() anyway.
-    if (this.lines.length > 50000) this.lines = this.lines.slice(-40000);
+    this.blocks.push({ type: 'raw', lines: wrapped });
+    this._rebuild();
     if (follow) this.scroll = 0;
     this.draw();
   }
 
   appendText(text, follow = true) {
     this.append(text.split('\n'), { follow });
+  }
+
+  /** Append a tool call as a collapsible block: `summary` is always shown,
+   *  `output` is rolled up to one dim hint unless details are expanded. */
+  appendTool(summary, output, { follow = true } = {}) {
+    const width = Math.max(20, this.term.cols - 1);
+    const s = [];
+    for (const line of [summary].flat()) s.push(...wrapAnsi(line, width));
+    const o = [];
+    for (const line of [output].flat()) o.push(...wrapAnsi(line, width));
+    this.blocks.push({ type: 'tool', summary: s, output: o, expanded: this.details });
+    this._rebuild();
+    if (follow) this.scroll = 0;
+    this.draw();
+  }
+
+  _rebuild() {
+    const p = this.p;
+    const lines = [];
+    for (const b of this.blocks) {
+      if (b.type === 'tool') {
+        lines.push(...b.summary);
+        if (b.expanded) lines.push(...b.output);
+        else lines.push(paint('dim',
+          `  └ ${b.output.length} line${b.output.length === 1 ? '' : 's'} rolled up — /details or ctrl+t`, p));
+      } else lines.push(...b.lines);
+    }
+    // Safety cap for very long sessions; scroll clamps in draw() anyway.
+    this.lines = lines.length > 50000 ? lines.slice(-40000) : lines;
+  }
+
+  /** Roll up or expand all tool details in the current transcript. */
+  setDetails(on) {
+    this.details = Boolean(on);
+    for (const b of this.blocks) if (b.type === 'tool') b.expanded = this.details;
+    this._rebuild();
+    this.draw();
+  }
+
+  toggleDetails() {
+    this.setDetails(!this.details);
+    return this.details;
+  }
+
+  /** Expand or roll up only the most recent tool block. */
+  toggleLastTool() {
+    for (let i = this.blocks.length - 1; i >= 0; i--) {
+      if (this.blocks[i].type === 'tool') {
+        this.blocks[i].expanded = !this.blocks[i].expanded;
+        this._rebuild();
+        this.draw();
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Scroll the transcript. Positive delta = up (back into history),
@@ -213,6 +316,7 @@ export class Renderer {
   }
 
   clearTranscript() {
+    this.blocks = [];
     this.lines = [];
     this.scroll = 0;
     this.term.clearScreen();
@@ -310,16 +414,17 @@ export class Renderer {
     for (let i = 0; i < viewportH; i++) {
       t.moveTo(1 + i, 1);
       t.clearLine();
-      if (visible[i]) t.write(visible[i]);
+      if (visible[i]) t.write(hardSplit(visible[i], width)[0]);
     }
 
-    // Bottom stack.
+    // Bottom stack. Every line is clamped to `width` (= cols - 1) so the
+    // terminal can never auto-wrap a drawn row and scroll the prompt away.
     let row = stackTop;
     const place = (line) => {
       if (row > t.rows) return;
       t.moveTo(row, 1);
       t.clearLine();
-      t.write(line);
+      t.write(hardSplit(sanitizeLine(line), width)[0]);
       row += 1;
     };
 
@@ -389,7 +494,7 @@ export class Renderer {
         rendered = `${prefix}${lineText}`;
       }
 
-      const wrapped = hardSplit(rendered, width);
+      const wrapped = hardSplit(sanitizeLine(rendered), width);
       if (isCursorLine) {
         const rowsBefore = out.length;
         const col = visibleWidth(prefix) + visibleWidth(lineText.slice(0, cursorColInLine));

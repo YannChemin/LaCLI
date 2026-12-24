@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { loadConfigFile, saveConfigFile, CONFIG_PATH } from './theme.js';
+import { loadConfigFile, saveConfigFile, CONFIG_PATH, PERMISSIONS_PATH } from './theme.js';
+import { modeNamed, expandPermissions, DEFAULT_MODE } from './policy.js';
+import { contextWindowFor, COMPACT_AT } from './context.js';
 
 // ---------------------------------------------------------------------------
 // Provider registry. Every provider speaks either the OpenAI chat-completions
@@ -137,6 +139,16 @@ export function anthropicKeySource() {
   return null;
 }
 
+/** Mode from config/env, with the legacy `autoApprove` boolean folded in. */
+export function resolveMode(file = {}, envMode = null) {
+  const fromEnv = modeNamed(envMode);
+  if (fromEnv) return fromEnv.name;
+  const fromFile = modeNamed(file.mode);
+  if (fromFile) return fromFile.name;
+  if (file.autoApprove) return 'auto';
+  return DEFAULT_MODE;
+}
+
 export class Config {
   constructor() {
     this.file = loadConfigFile();
@@ -145,7 +157,24 @@ export class Config {
     if (!this.providers[this.provider]) this.provider = DEFAULT_PROVIDER;
     this.model = this.file.model || null;
     this.zen = Boolean(this.file.zen);
-    this.autoApprove = Boolean(this.file.autoApprove);
+    // `autoApprove` (the old boolean) survives as an alias for the `auto` mode,
+    // so an existing config keeps behaving the same.
+    this.mode = resolveMode(this.file, process.env.LACLI_MODE);
+    // Context window handling: compact at half the window by default, which
+    // leaves room for a long tool-heavy answer after the summary.
+    this.autoCompact = this.file.autoCompact === undefined
+      ? true
+      : Boolean(this.file.autoCompact);
+    this.compactAt = Number.isFinite(Number(this.file.compactAt)) && Number(this.file.compactAt) > 0
+      ? Math.min(Number(this.file.compactAt), 0.95)
+      : COMPACT_AT;
+    // An explicit "contextWindow" is a claim about the model; the number the
+    // server reports (or its error message) outranks it.
+    this.contextWindowOverride = Number(this.file.contextWindow) > 0
+      ? Number(this.file.contextWindow)
+      : Number(process.env.LACLI_CONTEXT_WINDOW) > 0
+        ? Number(process.env.LACLI_CONTEXT_WINDOW)
+        : null;
   }
 
   get providerDef() {
@@ -158,6 +187,25 @@ export class Config {
 
   get modelId() {
     return this.model || this.providerDef.defaultModel || (this.providerDef.models[0]?.id ?? null);
+  }
+
+  /** Authored config rules (opencode `permissions`: last match wins). */
+  get permissionRules() {
+    return expandPermissions(this.file.permissions);
+  }
+
+  setMode(name) {
+    const mode = modeNamed(name);
+    if (!mode) throw new Error(`unknown mode: ${name}`);
+    this.mode = mode.name;
+    this.file.mode = mode.name;
+    delete this.file.autoApprove; // one source of truth from now on
+    saveConfigFile(this.file);
+    return mode;
+  }
+
+  setAutoApprove(on) {
+    return this.setMode(on ? 'auto' : DEFAULT_MODE).name;
   }
 
   setProvider(id, model) {
@@ -181,10 +229,11 @@ export class Config {
     saveConfigFile(this.file);
   }
 
-  setAutoApprove(on) {
-    this.autoApprove = on;
-    this.file.autoApprove = on;
+  setAutoCompact(on) {
+    this.autoCompact = Boolean(on);
+    this.file.autoCompact = this.autoCompact;
     saveConfigFile(this.file);
+    return this.autoCompact;
   }
 
   /** List models of one provider: static registry + live discovery for
@@ -227,4 +276,4 @@ export class Config {
   }
 }
 
-export { CONFIG_PATH };
+export { CONFIG_PATH, PERMISSIONS_PATH };

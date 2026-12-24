@@ -8,19 +8,23 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, append
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
-import { resolve as resolvePath, relative, isAbsolute, sep } from 'node:path';
 import { Terminal, LineEditor } from './terminal.js';
 import { Renderer, renderMarkdown, visibleWidth } from './renderer.js';
 import {
   detectTheme, watchGnomeTheme, paletteFromGnome, paint, RESET, BOLD, DIM, ITALIC, fg, bg,
 } from './theme.js';
-import { Config, CONFIG_PATH, anthropicKeySource } from './config.js';
+import { Config, CONFIG_PATH, PERMISSIONS_PATH, anthropicKeySource } from './config.js';
 import { chatStream, LLMError } from './llm.js';
 import { TOOL_DEFS, runTool, setMcpManager } from './tools.js';
-import { buildCommands, slashCompleter } from './commands.js';
+import { buildCommands, slashCompleter, bashCompleter } from './commands.js';
 import { copyToClipboard } from './clipboard.js';
 import { McpManager } from './mcp.js';
 import { discoverSessions } from './resume.js';
+import { Policy, Grants, grantsStore, MODES, modeNamed } from './policy.js';
+import {
+  estimateTokens, contextWindowFor, contextLimitFromError, isContextOverflow,
+  shouldCompact, formatTokens,
+} from './context.js';
 
 const SYSTEM_PROMPT = `You are LaCLI, a concise terminal coding agent.
 You help with coding tasks: reading, writing, editing files, running commands, searching code.
@@ -31,33 +35,196 @@ Format responses in markdown suitable for a terminal (short lines, code fences).
 
 const SESSIONS_DIR = join(homedir(), '.local', 'share', 'lacli', 'sessions');
 
+// What a refusal says back to the model. Goose's DECLINED_RESPONSE exists
+// because a bare "denied" makes a model retry with a variation forever; opencode
+// does the same with a CorrectedError ("the user declined this tool call").
+const DECLINED_RESPONSE = 'The user declined this tool call. Do not retry it or reword it to get around the decline. '
+  + 'If there is no alternative way to continue, say what you needed and stop.';
+const DENIED_PREFIX = 'This action is not available in the current approval mode, so it was not attempted. '
+  + 'Do not retry it or reword it to get around the restriction.';
+
+// What /compact (and automatic compaction) asks for. Short on purpose: the
+// summary is the part that has to fit every time after this.
+const SUMMARY_INSTRUCTION = 'Summarize the conversation so far in under 200 words, preserving decisions, file paths, and code context. Output only the summary.';
+
+function toolOutputLines(text, palette) {
+  const shown = text.length > 600 ? text.slice(0, 600) + '\n…' : text;
+  return shown.split('\n').map((l) => paint('dim', `  │ ${l}`, palette));
+}
+
+/** A plain-text digest of the turns being summarized. Real messages would have
+ *  to keep every tool call paired with its result to survive validation, and a
+ *  summariser does not need that, it needs the words. A fat tool dump must also
+ *  not overflow the very window compaction exists to protect, so each turn is
+ *  clipped and the oldest turns go first. */
+export function shrinkForSummary(messages, budget) {
+  const lines = messages.map((m) => {
+    let text = typeof m?.content === 'string' ? m.content : '';
+    const calls = (m?.tool_calls || [])
+      .map((tc) => `${tc?.function?.name}(${tc?.function?.arguments || ''})`);
+    if (calls.length) text = `${text}${text ? '\n' : ''}[calls: ${calls.join(', ')}]`;
+    if (m?.role === 'tool') text = text ? `[result] ${text}` : '[result]';
+    if (text.length > 1200) text = `${text.slice(0, 1200)}…`;
+    return `${m?.role || 'note'}: ${text}`;
+  });
+  // The newest turns are the ones a summary must not fudge, so keep those and
+  // drop the oldest until the request fits the budget.
+  while (lines.length > 1 && estimateTokens([{ role: 'user', content: lines.join('\n') }]) > budget) {
+    lines.shift();
+  }
+  return lines;
+}
+
 export class App {
   constructor(opts = {}) {
     this.opts = opts;
     this.cwd = process.cwd();
     this.cfg = new Config();
+    // Command line beats config for the window question: a flag like
+    // `--context 262144` is exactly how you tell LaCLI about a server it has
+    // not met. Neither is persisted: they describe this run.
+    if (opts.autoCompact != null) this.cfg.autoCompact = Boolean(opts.autoCompact);
+    if (opts.contextWindow) this.cfg.contextWindowOverride = Number(opts.contextWindow);
     this.mcp = new McpManager(() => this.cfg.file || {});
     setMcpManager(this.mcp);
     this.term = new Terminal({ onResize: () => this.renderer?.draw() });
     this.themeMode = opts.theme || detectTheme();
     this.palette = paletteFromGnome(this.themeMode);
-    this.renderer = new Renderer(this.term, { palette: this.palette });
+    // Tool output is rolled up by default so file dumps never flood the
+    // screen. Toggle with /details or Ctrl+T; config "details": true or
+    // LACLI_DETAILS=1 starts expanded.
+    this.details = Boolean(this.cfg.file?.details) || process.env.LACLI_DETAILS === '1';
+    this.renderer = new Renderer(this.term, { palette: this.palette, details: this.details });
     // Default OFF so native GNOME Terminal text selection (highlight -> copy)
     // works. Turn on with Ctrl+P or /mouse on for mouse-wheel scrolling.
     this.mouse = false;
     this.editor = new LineEditor({
       history: [],
-      onComplete: (value) => this.complete(value),
+      onComplete: (value, cursor) => this.complete(value, cursor),
     });
     this.commands = buildCommands(this);
     this.slashComplete = slashCompleter(this.commands);
+    this.bashComplete = bashCompleter();
     this.messages = [];
     this.sessionId = randomUUID();
     this.abort = null;
     this.running = false;
+    this.awaitingApproval = false; // modal approval owns the keyboard
+    this.queuedInputs = [];        // Enter while the LLM is running queues input
     this.transcriptLog = [];
     this.usage = { prompt: 0, completion: 0 };
+    // Context window bookkeeping (src/context.js). `reported` is what the
+    // server counted for the prompt it just saw; `reportedAt` is how long the
+    // transcript was then, so everything appended since is added on top of a
+    // real number instead of a guess. `known` remembers what a server said
+    // about a model, because the table is only a guess until it does.
+    this.ctxKnown = Object.create(null);
+    this.ctx = { model: '', window: 0, source: 'table', used: 0, reported: 0, reportedAt: 0, overhead: 0 };
+    this.refreshWindow();
     this.sessionCandidates = [];
+    this.grants = new Grants(grantsStore(opts.grantsFile || PERMISSIONS_PATH));
+    this.policy = new Policy({
+      mode: opts.mode || this.cfg.mode,
+      rules: this.cfg.permissionRules,
+      grants: this.grants,
+      cwd: this.cwd,
+      // An approval nobody can answer must not hang a piped or scripted run
+      // (opencode Unattended, goose headless config check).
+      interactive: opts.interactive != null ? opts.interactive
+        : Boolean(process.stdin.isTTY && process.stdin.setRawMode),
+    });
+  }
+
+  /** What the model is told about the current posture, so it does not keep
+   *  reaching for tools the policy has taken away (opencode rewrites the
+   *  denied-edit message in plan mode; aider's ask/help prompts say
+   *  "do not propose changes"). */
+  modeNote() {
+    const mode = this.policy.mode.name;
+    if (mode === 'plan') {
+      return 'Plan mode: reading and inspection are available, but tools that change anything are removed. Describe the changes you would make instead of attempting them.';
+    }
+    if (mode === 'yolo') {
+      return 'Auto-accept is fully on: tool calls run without confirmation. Be precise with destructive commands.';
+    }
+    if (mode === 'auto') {
+      return 'Most actions run without confirmation; a mutating shell command may still be declined by the user. Prefer the narrowest command that works.';
+    }
+    if (mode === 'ask') {
+      return 'Every tool call is confirmed by the user one at a time. Batch related reads into as few calls as you can.';
+    }
+    return null;
+  }
+
+  // --- context window ----------------------------------------------------------
+
+  /** The window to measure against, in tokens: `"contextWindow"` in the config
+   *  says so, then a number a server taught us about this exact model, then the
+   *  table for the model id. Re-read on every turn, so `/model` cannot leave a
+   *  measurement from another model in place. */
+  refreshWindow() {
+    const id = this.cfg.modelId || '';
+    if (id === this.ctx.model) return;
+    this.ctx.model = id;
+    this.ctx.reported = 0; // a different model counted a different prompt
+    this.ctx.reportedAt = 0;
+    this.ctx.overhead = 0;
+    const forced = this.cfg.contextWindowOverride;
+    const learned = this.ctxKnown[id] || 0;
+    this.ctx.window = forced || learned || contextWindowFor(id);
+    this.ctx.source = forced ? 'config' : learned ? 'server' : 'table';
+  }
+
+  /** Remember a limit a server stated for the current model. Returns true when
+   *  the number is new, which is when it is worth saying so out loud. */
+  learnWindow(tokens, why = 'server') {
+    const n = Number(tokens) || 0;
+    if (n < 512) return false;
+    const id = this.cfg.modelId || '';
+    const isNew = this.ctxKnown[id] !== n;
+    this.ctxKnown[id] = n;
+    if (isNew && !this.cfg.contextWindowOverride) {
+      this.ctx.window = n;
+      this.ctx.source = why;
+    }
+    return isNew;
+  }
+
+  /** Roughly what the next request would carry: what the server last counted
+   *  for a prompt of this shape, plus everything appended to the transcript
+   *  since it counted. A server that reports nothing leaves only the estimate,
+   *  which is why the trigger sits at half the window and not near the top. */
+  contextUsed() {
+    this.refreshWindow();
+    const est = estimateTokens(this.messages) + this.ctx.overhead;
+    if (!this.ctx.reported) return est;
+    const cut = Math.min(Math.max(this.ctx.reportedAt, 0), this.messages.length);
+    return Math.max(est, this.ctx.reported + estimateTokens(this.messages.slice(cut)));
+  }
+
+  /** Fraction of the window in use. */
+  contextFill() {
+    this.refreshWindow();
+    return this.ctx.window > 0 ? this.contextUsed() / this.ctx.window : 0;
+  }
+
+  resetContextCounters() {
+    this.ctx.reported = 0;
+    this.ctx.reportedAt = 0;
+    this.ctx.overhead = 0;
+  }
+
+  /** Is it time to summarise? Half the window by default: the point is to
+   *  compact while there is still room for a long answer *after* the summary,
+   *  and to stay clear of the limit even when the estimate is off by a third. */
+  autoCompactDue() {
+    if (!this.cfg.autoCompact) return false;
+    return shouldCompact({
+      used: this.contextUsed(),
+      window: this.ctx.window,
+      at: this.cfg.compactAt,
+      messages: this.messages.length,
+    });
   }
 
   // --- lifecycle -------------------------------------------------------------
@@ -83,6 +250,21 @@ export class App {
     this.updateStatus();
     this.refreshPrompt();
 
+    // Say out loud when the session is not in the default posture: a mode that
+    // asks nothing should never be a surprise (goose warns on first-run Auto,
+    // opencode prints an auto-approve notice in non-interactive runs).
+    if (this.policy.mode.name !== 'guarded') {
+      this.renderer.appendText(paint(
+        this.policy.mode.name === 'yolo' ? 'err' : 'dim',
+        `  mode: ${this.policy.mode.name} — ${this.policy.mode.note}`,
+        this.palette,
+      ));
+    }
+
+    if (this.grants.corrupt) {
+      this.renderer.appendText(paint('err', `  ${PERMISSIONS_PATH} is unreadable — no remembered grants applied`, this.palette));
+    }
+
     if (this.opts.initialPrompt) {
       this.onSubmit(this.opts.initialPrompt);
     }
@@ -99,8 +281,10 @@ export class App {
   }
 
   placeholder() {
-    const m = this.cfg.modelId || 'no model';
-    return this.cfg.zen ? '' : `ask anything — /help for commands (${this.cfg.provider} · ${m})`;
+    if (this.awaitingApproval) return 'waiting for approval — y a n or s';
+    // Provider/model live in the status line right below the prompt; keep
+    // the placeholder short so it does not repeat them.
+    return this.cfg.zen ? '' : 'ask anything — /help for commands';
   }
 
   updateStatus() {
@@ -108,23 +292,53 @@ export class App {
     const model = this.cfg.modelId || 'no model';
     const tokens = this.usage.prompt + this.usage.completion;
     const tokenStr = tokens ? ` · ${tokens} tok` : '';
-    const approve = this.cfg.autoApprove ? ' · auto-approve' : '';
+    // How full the model's window is, once it is worth watching: this is what
+    // auto-compact acts on, so the number that fired has to be visible.
+    let ctxStr = '';
+    if (this.cfg.autoCompact) {
+      const pct = Math.round(this.contextFill() * 100);
+      if (pct >= 25) ctxStr = ` · ${pct}% ctx`;
+    }
+    // The default posture is quiet; anything else must be visible, and `yolo`
+    // loudest (opencode keeps autoaccept in the UI, goose shows the mode).
+    const mode = this.policy.mode.name;
+    let approve = '';
+    if (mode !== 'guarded') approve = ` · ${mode}`;
+    if (mode === 'yolo') approve = ' · yolo';
+    if (this.policy.skippedTurn) approve += ' · skipping';
+    const details = this.details ? ' · details' : '';
     const mouse = this.mouse ? '' : ' · select';
-    this.renderer.setStatus(`${this.cfg.provider} · ${model} · ${this.themeMode}${tokenStr}${approve}${mouse}`);
+    this.renderer.setStatus(
+      `${this.cfg.provider} · ${model} · ${this.themeMode}${tokenStr}${ctxStr}${approve}${details}${mouse}`,
+    );
   }
 
   // --- input handling ----------------------------------------------------------
 
   onKey(ev) {
+    // During a y/N authorization the dedicated approval listener owns the
+    // keyboard: no prompt editing, scrolling or shortcuts until y or n.
+    if (this.awaitingApproval) return;
+
     // Scrolling works at all times, including while the agent runs.
     if (this.handleScroll(ev.key)) return;
+    // Roll up / expand tool details at any time, even while the agent runs.
+    if (ev.key === 'ctrl-t') { this.cmdDetails(); return; }
 
-    if (this.running) {
-      if (ev.key === 'escape' || ev.key === 'ctrl-c') {
-        this.abort?.abort();
-        return;
+    // While the LLM runs, typing edits the prompt freely; only Enter queues
+    // the line for submission, and Esc / Ctrl+C interrupt the LLM.
+    if (this.running && (ev.key === 'escape' || ev.key === 'ctrl-c')) {
+      this.abort?.abort();
+      return;
+    }
+    if (this.running && ev.key === 'enter') {
+      const text = this.editor.submit();
+      if (text.trim()) {
+        this.queuedInputs.push(text.trim());
+        this.renderer.appendText(paint('dim', `  queued: ${text.trim()}`, this.palette));
       }
-      return; // swallow input while agent works
+      this.refreshPrompt();
+      return;
     }
 
     const now = Date.now();
@@ -139,7 +353,16 @@ export class App {
         this.refreshPrompt();
         break;
       case 'tab':
-        if (this.editor.completion) this.editor.completeNext();
+        // Tab completes: opens the menu if needed, inserts the candidate when
+        // there is only one, otherwise cycles the highlight so alternatives
+        // can be browsed before narrowing down.
+        if (!this.editor.completion) {
+          this.editor.requestCompletion();
+        } else if (this.editor.completion.items.length === 1) {
+          this.editor.acceptCompletion();
+        } else {
+          this.editor.completeNext();
+        }
         this.refreshPrompt();
         break;
       case 'shift-tab':
@@ -160,6 +383,7 @@ export class App {
       case 'ctrl-k': this.editor.killLine(); this.refreshPrompt(); break;
       case 'ctrl-g': this.renderer.jumpToBottom(); break;
       case 'ctrl-y': this.copyLastAnswer(); break;
+      case 'ctrl-t': this.cmdDetails(); break;
       case 'ctrl-p': this.toggleMouse(); break;
       case 'ctrl-l': this.renderer.repaintAll(); break;
       case 'ctrl-c':
@@ -214,14 +438,21 @@ export class App {
   }
 
   refreshPrompt() {
+    // During an authorization the prompt shows nothing editable: entry is
+    // disabled until y/n, then the pending draft comes back.
+    if (this.awaitingApproval) {
+      this.renderer.setPrompt('', 0, { placeholder: this.placeholder() });
+      this.renderer.setCompletion(null);
+      return;
+    }
     this.renderer.setPrompt(this.editor.value, this.editor.cursor, { placeholder: this.placeholder() });
     this.renderer.setCompletion(this.editor.completion);
   }
 
-  complete(value) {
+  complete(value, cursor = value.length) {
     const slash = this.slashComplete(value);
     if (slash.length) return slash;
-    return [];
+    return this.bashComplete(value, cursor);
   }
 
   // --- submission ---------------------------------------------------------------
@@ -262,6 +493,7 @@ export class App {
   async agentLoop() {
     this.running = true;
     this.abort = new AbortController();
+    this.policy.resetTurn(); // a fresh message starts with nothing skipped
     this.renderer.setBusy(true, 'thinking');
 
     const maxIterations = 24;
@@ -282,6 +514,11 @@ export class App {
       this.updateStatus();
       this.saveSession();
       this.refreshPrompt();
+      // Lines queued with Enter while the LLM ran go out next, in order.
+      if (this.queuedInputs.length) {
+        const next = this.queuedInputs.shift();
+        setImmediate(() => { this.onSubmit(next); });
+      }
     }
   }
 
@@ -304,11 +541,23 @@ export class App {
     }
   }
 
-  async turn() {
+  async turn(attempt = 0) {
+    // Never send a prompt we already know is half the window: compact first,
+    // while the model still has something to summarize from.
+    if (attempt === 0 && this.autoCompactDue()) await this.compact({ auto: true });
+    const note = this.modeNote();
     const apiMessages = [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: note ? `${SYSTEM_PROMPT}\n\n${note}` : SYSTEM_PROMPT },
       ...this.messages,
     ];
+    // A denied tool is not offered at all, so the model cannot try to use it
+    // (opencode isActionDenied drives tool discovery the same way).
+    const tools = this.policy.visibleTools(TOOL_DEFS);
+    // The server counts the system prompt and the tool schemas too, and neither
+    // is in this.messages: carry their size as a constant on top of its number.
+    this.ctx.overhead = estimateTokens([apiMessages[0]])
+      + Math.ceil(JSON.stringify(tools || []).length / 4);
+    const sentCount = this.messages.length;
 
     let textBuf = '';
     let toolCalls = [];
@@ -317,7 +566,7 @@ export class App {
     try {
       for await (const ev of chatStream(this.cfg, {
         messages: apiMessages,
-        tools: TOOL_DEFS,
+        tools,
         signal: this.abort.signal,
       })) {
         if (ev.type === 'text') {
@@ -331,6 +580,12 @@ export class App {
         } else if (ev.type === 'usage') {
           this.usage.prompt += ev.usage.prompt_tokens || 0;
           this.usage.completion += ev.usage.completion_tokens || 0;
+          if (ev.usage.prompt_tokens) {
+            // The true size of a true prompt. Everything appended after this
+            // request is the only part the estimate has to carry.
+            this.ctx.reported = ev.usage.prompt_tokens;
+            this.ctx.reportedAt = sentCount;
+          }
         }
       }
     } catch (err) {
@@ -338,6 +593,24 @@ export class App {
         this.renderer.endStream(); // commit partial text before the note
         this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
         return 'interrupted';
+      }
+      // The other failure an over-long transcript causes: the server said no to
+      // the size of it. Believe the number in its message, shrink, send once.
+      if (err instanceof LLMError && this.cfg.autoCompact && isContextOverflow(err.message)) {
+        this.renderer.endStream();
+        this.learnWindow(
+          contextLimitFromError(err.message)
+          || Math.floor((this.ctx.reported || this.ctx.window) * 0.8),
+          'server',
+        );
+        const shrank = attempt === 0 && await this.compact({ auto: true });
+        if (shrank) {
+          this.renderer.appendText(paint('dim', `  ↻ prompt did not fit ${
+            formatTokens(this.ctx.window)} tokens — compacted and retrying`, this.palette));
+          return this.turn(1);
+        }
+        this.renderer.appendText(paint('dim', `  (window taken as ${
+          formatTokens(this.ctx.window)} — /compact when you can)`, this.palette));
       }
       throw err;
     }
@@ -359,20 +632,60 @@ export class App {
       try { args = JSON.parse(tc.function.arguments || '{}'); } catch { args = {}; }
       const summary = this.toolSummary(name, args);
 
-      const approved = this.cfg.autoApprove || (await this.confirmTool(name, summary, args));
-      if (!approved) {
+      const decision = this.policy.decide(name, args);
+
+      // Refuse a tool the policy has taken away without ever asking (opencode
+      // hides it, so reaching it means the model tried something unavailable).
+      if (decision.effect === 'deny') {
         this.messages.push({
           role: 'tool', tool_call_id: tc.id,
-          content: 'User denied this tool call.',
+          content: `${DENIED_PREFIX}${decision.reason ? ` (${decision.reason})` : ''}`,
         });
+        this.transcriptLog.push({ role: 'tool', text: `denied: ${summary} — ${decision.reason || 'denied'}` });
+        this.renderer.appendText(paint('dim', `  ⊘ ${summary} — denied (${decision.reason || 'policy'})`, this.palette));
+        continue;
+      }
+
+      let approved = decision.effect === 'allow';
+      if (!approved) approved = await this.confirmTool(name, summary, args, decision);
+      if (!approved) {
+        // Say so: a modal that vanishes with no trace reads as a hung agent.
+        this.renderer.appendText(paint('dim', `  ⊘ ${summary} — ${
+          this.policy.skippedTurn ? 'skipped for this turn' : 'declined'}`, this.palette));
+        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: DECLINED_RESPONSE });
         this.transcriptLog.push({ role: 'tool', text: `denied: ${summary}` });
         continue;
       }
 
-      this.renderer.append([paint('dim', `  ⚙ ${summary}`, this.palette)]);
+      // Same call three times in a row with nobody watching: stop treating it
+      // as routine and ask (goose RepetitionInspector, opencode V1 doom_loop).
+      // Only silently-allowed calls are counted: an ask the human answered is
+      // already a human in the loop, and yolo asks nothing at all.
+      const quiet = approved && decision.effect === 'allow' && this.policy.watchesRepeats();
+      if (quiet && this.policy.noteRepeat(decision.key)) {
+        const again = await this.confirmTool(name, summary, args, {
+          ...decision, required: true, save: [], reason: 'repeated identical call',
+        });
+        if (!again) {
+          this.renderer.appendText(paint('dim', `  ⊘ ${summary} — declined`, this.palette));
+          this.messages.push({ role: 'tool', tool_call_id: tc.id, content: DECLINED_RESPONSE });
+          this.transcriptLog.push({ role: 'tool', text: `denied: ${summary}` });
+          continue;
+        }
+      }
+
+      const waived = this.policy.lastWaived;
       const output = await runTool(name, tc.function.arguments, { cwd: this.cwd });
       const shown = output.length > 600 ? output.slice(0, 600) + '\n…' : output;
-      this.renderer.append(shown.split('\n').map((l) => paint('dim', `  │ ${l}`, this.palette)));
+      const lines = toolOutputLines(output, this.palette);
+      if (waived) {
+        lines.unshift(paint('warn', `  │ ⚠ yolo ran this despite: ${waived}`, this.palette));
+        this.policy.lastWaived = null;
+      }
+      this.renderer.appendTool(
+        paint('dim', `  ⚙ ${summary}`, this.palette),
+        lines,
+      );
       this.transcriptLog.push({ role: 'tool', text: `${summary}\n${shown}` });
       this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output });
     }
@@ -394,47 +707,72 @@ export class App {
     }
   }
 
-  _isWithinCwd(targetPath) {
-    try {
-      const root = resolvePath(this.cwd);
-      const target = resolvePath(this.cwd, String(targetPath || ''));
-      const rel = relative(root, target);
-      return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel));
-    } catch {
-      return false;
-    }
-  }
+  /** Modal confirmation. Keys: y once · a always (only when there is something
+   *  safe to remember) · n no · s skip the rest of this turn. Enter takes the
+   *  mode's default answer, which is yes in `ask` (aider defaults every prompt
+   *  to yes) and no elsewhere. */
+  async confirmTool(name, summary, args = {}, decision = null) {
+    const p = this.palette;
+    const mode = this.policy.mode;
+    const d = decision || this.policy.decide(name, args);
+    const canAlways = d.save.length > 0;
+    const defaultYes = Boolean(mode.defaultYes) && !d.required;
 
-  async confirmTool(name, summary, args = {}) {
-    // Auto-accept: reads everywhere; writes/edits only inside the launch folder.
-    if (name === 'read' || name === 'glob' || name === 'grep') return true;
-    if ((name === 'write' || name === 'edit') && this._isWithinCwd(args.path)) return true;
-    // MCP discovery is read-only.
-    if (name === 'mcp_servers' || name === 'mcp_tools') return true;
-    if (name === 'mcp_call') {
-      const server = String(args.server || '');
-      const tool = String(args.tool || '');
-      // These configured MCP servers are read-only knowledge/toolbox services.
-      // Gate obviously mutating tool names as a safety net.
-      const mutating = /(^|_)(store|remember|write|delete|remove|unlink|link|set|put|create|update|install|exec|run)($|_)/i;
-      if (['grassgis', 'debtool', 'geovision', 'xerj'].includes(server) && !mutating.test(tool)) return true;
+    // Aider's explicit_yes_required shows as a warning the blanket mode cannot
+    // wave through; goose hides "always" behind a security alert.
+    const NOTES = {
+      'repeated identical call': 'the same call three times in a row',
+      'no rule matched': `${mode.label} mode asks before this`,
+    };
+    const why = d.required && d.reason && !NOTES[d.reason] ? d.reason : null;
+    // An unexpected prompt says why it is unexpected.
+    const note = why ? null : (NOTES[d.reason] || d.reason);
+
+    let keys = defaultYes ? 'Y/n' : 'y/N';
+    if (canAlways) keys = defaultYes ? 'Y/a/n/s' : 'y/a/n/s';
+    const line = [
+      `${paint(d.required ? 'err' : 'warn', '  ? ', p, { bold: true })} allow ${paint('fg', summary, p)}? ${paint('dim', `[${keys}]`, p)}`,
+    ];
+    if (why) line.unshift(paint('err', `  ⚠ ${why}${d.required && !canAlways ? ' — nothing remembered' : ''}`, p));
+    if (note) line.push(paint('dim', `  ${note}`, p));
+    if (canAlways) line.push(paint('dim', `  a → always: ${d.save.join(', ')}`, p));
+    else if (!note && d.opaque) {
+      line.push(paint('dim', '  (nothing remembered: this command cannot be summarised as a pattern)', p));
     }
-    if (this.cfg.autoApprove) return true;
-    // Simple y/N confirmation: temporarily take over the key listener.
+
+    this.awaitingApproval = true;
+    this.refreshPrompt();
+    this.renderer.setBusy(true, 'asking');
     return new Promise((resolveConfirm) => {
-      const p = this.palette;
-      this.renderer.append([
-        `${paint('warn', '  ? ', p, { bold: true })} allow ${paint('fg', summary, p)}? ${paint('dim', '[y/N]', p)}`,
-      ]);
+      this.renderer.append(line);
       const prev = this.term._listener;
+      const done = (yes) => {
+        if (!this.awaitingApproval) return;
+        this.awaitingApproval = false;
+        this.term._listener = prev;
+        this.renderer.setBusy(true, 'thinking');
+        this.refreshPrompt();
+        resolveConfirm(yes);
+      };
       this.term._listener = (ev) => {
-        const yes = ev.key === 'char' && (ev.char === 'y' || ev.char === 'Y');
-        const no = ev.key === 'char' && (ev.char === 'n' || ev.char === 'N')
-          || ev.key === 'escape' || ev.key === 'enter' || ev.key === 'ctrl-c';
-        if (yes || no) {
-          this.term._listener = prev;
-          resolveConfirm(yes);
+        const ch = ev.key === 'char' ? ev.char : null;
+        if (ch === 'y' || ch === 'Y') return done(true);
+        if (ch === 'a' || ch === 'A') {
+          if (canAlways) {
+            const added = this.policy.remember(d);
+            this.renderer.appendText(paint('dim',
+              `  remembered: ${added.map((e) => `${e.action} ${e.resource}`).join(', ')}${added.length ? '' : ' (already known)'}`, p));
+          }
+          return done(true);
         }
+        if (ch === 's' || ch === 'S') {
+          this.policy.skippedTurn = true; // aider ConfirmGroup: "(S)kip all"
+          this.updateStatus();
+          return done(false);
+        }
+        if (ch === 'n' || ch === 'N') return done(false);
+        if (ev.key === 'enter') return done(defaultYes); // blank line = default
+        if (ev.key === 'escape' || ev.key === 'ctrl-c') return done(false);
       };
     });
   }
@@ -445,6 +783,11 @@ export class App {
       let msg = err.message;
       if (err.status === 401) msg += ' — check your API key (/provider, env, or config)';
       if (err.status === 429) msg += ' — rate limited, try again shortly';
+      if (isContextOverflow(err.message)) {
+        // Auto-compact is off or already tried: say what the size really is.
+        this.learnWindow(contextLimitFromError(err.message) || 0);
+        msg += `\n  the prompt is over the model's context window (/compact, or /compact on to do it automatically)`;
+      }
       this.renderer.appendText(paint('err', `  ✗ ${msg}`, p));
     } else {
       this.renderer.appendText(paint('err', `  ✗ ${err.message}`, p));
@@ -468,6 +811,8 @@ export class App {
       ['tab / shift-tab', 'complete'], ['↑ ↓', 'history'],
       ['pgup / pgdn · wheel', 'scroll transcript'], ['ctrl+g', 'jump to bottom'],
       ['ctrl+y', 'copy last answer'], ['ctrl+p', 'toggle mouse (text select)'],
+      ['ctrl+t', 'roll up / expand tool details'],
+      ['enter (while running)', 'queue the line for the next turn'],
       ['ctrl+u / ctrl+k', 'cut line'], ['ctrl+l', 'redraw'], ['esc', 'interrupt run'],
       ['ctrl+c (×2) / ctrl+d', 'quit (empty line)'], ['ctrl+z', 'suspend'],
     ];
@@ -589,6 +934,7 @@ export class App {
   cmdClear() {
     this.messages = [];
     this.transcriptLog = [];
+    this.resetContextCounters(); // an empty transcript is not a 128k prompt
     this.renderer.clearTranscript();
   }
 
@@ -649,6 +995,26 @@ export class App {
     if (a === 'on') { this.mouse = true; this.term.setMouse(true); this.renderer.appendText(paint('dim', '  mouse on (wheel scroll; native text selection disabled)', this.palette)); this.updateStatus(); return; }
     if (a === 'off') { this.mouse = false; this.term.setMouse(false); this.renderer.appendText(paint('dim', '  mouse off (native text selection enabled; use PgUp/PgDn to scroll)', this.palette)); this.updateStatus(); return; }
     this.toggleMouse();
+  }
+
+  /** Roll up or expand tool output details (/details [on|off|last]). */
+  cmdDetails(args) {
+    const a = (args || '').trim().toLowerCase();
+    const p = this.palette;
+    if (a === 'last') {
+      if (this.renderer.toggleLastTool()) {
+        this.renderer.appendText(paint('dim', '  last tool output toggled', p));
+      } else {
+        this.renderer.appendText(paint('dim', '  no tool output yet', p));
+      }
+      return;
+    }
+    const on = a === 'on' ? true : a === 'off' ? false : !this.details;
+    this.details = on;
+    this.renderer.setDetails(on);
+    this.renderer.appendText(paint('dim',
+      on ? '  details expanded (/details off or ctrl+t to roll up)' : '  details rolled up (/details or ctrl+t to expand)', p));
+    this.updateStatus();
   }
 
   async cmdMcp(args) {
@@ -733,28 +1099,104 @@ export class App {
     this.copyLastAnswer();
   }
 
-  async cmdCompact() {
+  /** Summarize the older turns into one message, keeping the recent tail.
+   *  `auto` is the trigger inside the agent loop: it says why it fired, and on
+   *  failure still makes room instead of sending the same refused request. */
+  async compact({ auto = false } = {}) {
+    const p = this.palette;
     if (this.messages.length < 4) {
-      this.renderer.appendText(paint('dim', '  nothing to compact', this.palette));
-      return;
+      if (!auto) this.renderer.appendText(paint('dim', '  nothing to compact', p));
+      return false;
     }
-    this.renderer.appendText(paint('dim', '  compacting…', this.palette));
-    const keep = this.messages.slice(-6);
-    const old = this.messages.slice(0, -6);
+    this.refreshWindow();
+    const window = this.ctx.window || 1;
+    // Keep the tail the work is actually happening in, but never more than a
+    // quarter of the window: when the server has just refused a prompt, the
+    // recent tool dumps are part of the problem, not the history.
+    let keep = 6;
+    while (keep > 1 && estimateTokens(this.messages.slice(-keep)) > window * 0.25) keep -= 1;
+    const at = this.tailStart(keep);
+    const old = this.messages.slice(0, at);
+    const tail = this.messages.slice(at);
+    if (!old.length) {
+      if (!auto) this.renderer.appendText(paint('dim', '  nothing to compact', p));
+      return false;
+    }
+    this.renderer.appendText(paint('dim', auto
+      ? `  ⋯ context at ${Math.round((this.contextUsed() / window) * 100)}% of ${formatTokens(window)} — compacting…`
+      : '  compacting…', p));
+    const digest = shrinkForSummary(old, Math.max(4096, Math.floor(window * 0.5)));
     const summaryReq = [
-      { role: 'system', content: 'Summarize the conversation so far in under 200 words, preserving decisions, file paths, and code context. Output only the summary.' },
-      ...old,
+      { role: 'system', content: SUMMARY_INSTRUCTION },
+      { role: 'user', content: `[Transcript to summarize]\n${digest.join('\n')}` },
     ];
     try {
       let summary = '';
       for await (const ev of chatStream(this.cfg, { messages: summaryReq, signal: this.abort?.signal })) {
         if (ev.type === 'text') summary += ev.text;
       }
-      this.messages = [{ role: 'user', content: `[Conversation summary]\n${summary}` }, ...keep];
-      this.renderer.appendText(paint('accent2', `  compacted ${old.length} messages → summary`, this.palette));
+      if (!summary.trim()) throw new Error('the model returned an empty summary');
+      this.messages = [{ role: 'user', content: `[Conversation summary]\n${summary}` }, ...tail];
+      this.resetContextCounters();
+      this.renderer.appendText(paint('accent2', `  compacted ${old.length} messages → summary (${
+        formatTokens(this.contextUsed())}/${formatTokens(this.ctx.window)} tokens)`, p));
+      this.updateStatus();
+      return true;
     } catch (err) {
-      this.renderer.appendText(paint('err', `  compact failed: ${err.message}`, this.palette));
+      this.renderer.appendText(paint('err', `  compact failed: ${err.message}`, p));
+      if (!auto) return false;
+      // A session that cannot summarize still cannot be asked to carry on
+      // throwing 400s: drop the old turns and keep going, saying so.
+      this.messages = [{
+        role: 'user',
+        content: `[${old.length} earlier messages were trimmed to fit the model's context window; `
+          + 'their content is no longer available.]',
+      }, ...tail];
+      this.resetContextCounters();
+      this.renderer.appendText(paint('dim', `  ⋯ dropped ${old.length} old messages to fit ${
+        formatTokens(this.ctx.window)} tokens`, p));
+      this.updateStatus();
+      return true;
     }
+  }
+
+  /** Where a kept tail may begin: never between an assistant's tool call and
+   *  the results answering it, which every API rejects as an orphaned result. */
+  tailStart(keep) {
+    let start = Math.max(0, this.messages.length - keep);
+    while (start > 0 && this.messages[start]?.role === 'tool') start -= 1;
+    while (start < this.messages.length && this.messages[start]?.role === 'tool') start += 1;
+    return start;
+  }
+
+  cmdCompactInfo() {
+    this.refreshWindow();
+    const p = this.palette;
+    const used = this.contextUsed();
+    const pct = this.ctx.window ? Math.round((used / this.ctx.window) * 100) : 0;
+    const from = { config: 'config.json', server: 'reported by the server', table: 'model table' };
+    const lines = [paint('fg', `context: ${formatTokens(used)} / ${formatTokens(this.ctx.window)} tokens (${pct}%)`, p, { bold: true })];
+    lines.push(paint('dim', `  window from ${from[this.ctx.source] || this.ctx.source} · ${this.messages.length} messages`, p));
+    lines.push(paint('dim', `  compacts at ${Math.round(this.cfg.compactAt * 100)}% · auto-compact ${this.cfg.autoCompact ? 'on' : 'off'} (/compact on|off)`, p));
+    if (this.ctx.reported) {
+      lines.push(paint('dim', `  last prompt the server counted: ${formatTokens(this.ctx.reported)} tokens`, p));
+    }
+    this.renderer.append(lines);
+    this.updateStatus();
+  }
+
+  async cmdCompact(args) {
+    const a = (args || '').trim().toLowerCase();
+    if (a === 'on' || a === 'off') {
+      const on = a === 'on';
+      this.cfg.setAutoCompact(on);
+      this.renderer.appendText(paint('dim', `  auto-compact ${on ? 'on' : 'off'} — compacts at ${
+        Math.round(this.cfg.compactAt * 100)}% of ${formatTokens(this.ctx.window)} tokens`, this.palette));
+      this.updateStatus();
+      return;
+    }
+    if (a === 'status' || a === 'info') { this.cmdCompactInfo(); return; }
+    await this.compact();
   }
 
   cmdSave(args) {
@@ -771,9 +1213,80 @@ export class App {
     }
   }
 
+  /** /approve stays as the fast toggle it always was: guarded <-> auto. */
   cmdApprove() {
-    this.cfg.setAutoApprove(!this.cfg.autoApprove);
-    this.renderer.appendText(paint('dim', this.cfg.autoApprove ? '  auto-approve ON' : '  auto-approve off', this.palette));
+    const on = !(this.policy.mode.name === 'auto' || this.policy.mode.name === 'yolo');
+    this.cfg.setAutoApprove(on);
+    this.policy.setMode(this.cfg.mode);
+    const p = this.palette;
+    this.renderer.appendText(paint('dim',
+      on ? '  auto-approve ON (mode: auto) — /mode plan|ask|guarded|auto|yolo' : '  auto-approve off (mode: guarded)', p));
+    this.updateStatus();
+    this.refreshPrompt();
+  }
+
+  cmdMode(args) {
+    const p = this.palette;
+    const arg = (args || '').trim();
+    if (!arg) {
+      this.renderer.append(this.modeLines(p));
+      return;
+    }
+    const mode = modeNamed(arg);
+    if (!mode) {
+      this.renderer.appendText(paint('err', `  unknown mode: ${arg} — /mode shows the list`, p));
+      return;
+    }
+    this.cfg.setMode(mode.name);
+    this.policy.setMode(mode.name);
+    this.renderer.appendText(paint('dim', `  mode → ${mode.name} — ${mode.note}`, p));
+    if (mode.name === 'yolo') {
+      this.renderer.appendText(paint('err', '  yolo: nothing will ask again, including the risk floor', p));
+    }
+    this.updateStatus();
+    this.refreshPrompt();
+  }
+
+  modeLines(p) {
+    const lines = [paint('fg', 'approval modes', p, { bold: true })];
+    for (const m of MODES) {
+      const active = m.name === this.policy.mode.name;
+      lines.push(`  ${paint(active ? 'accent' : 'accent2', (active ? '▸ ' : '  ') + m.name.padEnd(9), p, { bold: active })} ${paint('dim', m.note, p)}`);
+    }
+    lines.push('');
+    lines.push(paint('dim', '  /mode <name> switches · aliases: approve→ask, smart_approve→guarded, never_ask→auto', p));
+    lines.push(paint('dim', `  rules: ${CONFIG_PATH} ("permissions") · remembered grants: ${PERMISSIONS_PATH} (/permissions)`, p));
+    return lines;
+  }
+
+  /** /permissions [clear] — what the policy will do right now, and why. */
+  cmdPermissions(args) {
+    const p = this.palette;
+    const arg = (args || '').trim().toLowerCase();
+    if (arg === 'clear') {
+      const n = this.grants.entries.length;
+      this.grants.entries = [];
+      this.grants.store.save({ permissions: [] });
+      this.renderer.appendText(paint('dim', `  dropped ${n} remembered grant${n === 1 ? '' : 's'}`, p));
+      return;
+    }
+    const lines = [paint('fg', `mode: ${this.policy.mode.name}`, p, { bold: true })];
+    const authored = this.policy.rules;
+    lines.push(paint('dim', `  config rules (${authored.length}) — last match wins, no match asks`, p));
+    for (const r of authored) {
+      lines.push(`    ${paint(r.effect === 'deny' ? 'err' : r.effect === 'allow' ? 'accent2' : 'warn', r.effect.padEnd(5), p)} ${paint('fg', `${r.action} ${r.resource}`, p)}`);
+    }
+    if (!authored.length) lines.push(paint('dim', '    (none)', p));
+    lines.push(paint('dim', `  remembered grants (${this.grants.entries.length}) — settle an ask only, never a deny`, p));
+    for (const g of this.grants.entries) {
+      lines.push(`    ${paint('accent2', 'allow'.padEnd(5), p)} ${paint('fg', `${g.action} ${g.resource}`, p)}`);
+    }
+    if (!this.grants.entries.length) lines.push(paint('dim', '    (none — answer a prompt with `a` to add one)', p));
+    if (this.grants.corrupt) {
+      lines.push(paint('err', `  ${PERMISSIONS_PATH} is unreadable: left as it is, no grants applied`, p));
+    }
+    lines.push(paint('dim', '  /permissions clear removes the remembered grants', p));
+    this.renderer.append(lines);
   }
 
   cmdCwd() {
@@ -868,6 +1381,18 @@ export class App {
       } else if (e.role === 'assistant') {
         shown += (e.text || '').length;
         this.renderer.append(renderMarkdown(e.text, this.palette));
+      } else if (e.role === 'tool') {
+        const text = e.text || '';
+        const nl = text.indexOf('\n');
+        if (nl === -1) {
+          this.renderer.appendText(paint('dim', `  ⚙ ${text}`, this.palette));
+        } else {
+          shown += Math.min(text.length - nl, 600);
+          this.renderer.appendTool(
+            paint('dim', `  ⚙ ${text.slice(0, nl)}`, this.palette),
+            toolOutputLines(text.slice(nl + 1), this.palette),
+          );
+        }
       }
     }
     const p = this.palette;
@@ -943,6 +1468,37 @@ export function parseArgs(argv) {
       theme = argv[++i];
     } else if (a.startsWith('--theme=')) {
       theme = a.slice('--theme='.length);
+    } else if (a === '--mode') {
+      opts.mode = argv[++i];
+      if (opts.mode == null) throw new Error('--mode needs one of: plan, ask, guarded, auto, yolo');
+    } else if (a.startsWith('--mode=')) {
+      opts.mode = a.slice('--mode='.length);
+    } else if (a === '--plan') {
+      opts.mode = 'plan';
+    } else if (a === '--ask') {
+      opts.mode = 'ask';
+    } else if (a === '--guarded') {
+      opts.mode = 'guarded';
+    } else if (a === '--auto' || a === '--approve' || a === '--yes' || a === '--yes-always') {
+      // aider's --yes-always and opencode's --auto: accept on the user's behalf,
+      // but a mutating shell command still needs a human.
+      opts.mode = 'auto';
+    } else if (a === '--yolo' || a === '--dangerously-skip-permissions') {
+      // opencode keeps both as hidden aliases of one boolean; LaCLI splits them
+      // because that flag is the only thing standing between auto and no floor.
+      opts.mode = 'yolo';
+    } else if (a === '--no-autocompact') {
+      opts.autoCompact = false;
+    } else if (a === '--autocompact') {
+      opts.autoCompact = true;
+    } else if (a === '--context') {
+      const n = Number(argv[++i]);
+      if (!(n >= 512)) throw new Error('--context needs a token count, e.g. --context 262144');
+      opts.contextWindow = n;
+    } else if (a.startsWith('--context=')) {
+      const n = Number(a.slice('--context='.length));
+      if (!(n >= 512)) throw new Error('--context needs a token count, e.g. --context 262144');
+      opts.contextWindow = n;
     } else if (a === '--help' || a === '-h') {
       opts.help = true;
     } else if (!a.startsWith('-')) {
@@ -951,6 +1507,11 @@ export function parseArgs(argv) {
   }
   if (promptParts.length) opts.initialPrompt = promptParts.join(' ');
   if (theme) opts.theme = theme;
+  // A mistyped mode must fail loudly at the command line: silently running in
+  // the default posture is the one thing an approval flag must never do.
+  if (opts.mode != null && !modeNamed(opts.mode)) {
+    throw new Error(`unknown approval mode: ${opts.mode} (plan, ask, guarded, auto, yolo)`);
+  }
   return opts;
 }
 
@@ -959,11 +1520,26 @@ export async function startApp(argv) {
   if (opts.help) {
     process.stdout.write(
       'lacli — zen terminal coding agent\n\n'
-      + 'usage: lacli [prompt] [--continue|-c|--resume|-r [source]] [--no-resume] [--theme dark|light]\n\n'
+      + 'usage: lacli [prompt] [--continue|-c|--resume|-r [source]] [--no-resume] [--theme dark|light]\n'
+      + '              [--mode plan|ask|guarded|auto|yolo] [--auto] [--yolo]\n'
+      + '              [--context <tokens>] [--no-autocompact]\n\n'
       + '  -c, --continue, -r, --resume   resume latest previous session in this folder\n'
       + '                                 (LaCLI, Vibe, Claude Code, OpenCode, Goose, Aider)\n'
       + '  --resume opencode              pick a specific agent by source\n'
-      + '  --no-resume                    ignore config.autoResume\n',
+      + '  --no-resume                    ignore config.autoResume\n'
+      + '  --mode <name>                  approval mode (also $LACLI_MODE, "mode" in config)\n'
+      + '       plan                      read and inspect, never change anything\n'
+      + '       ask                       confirm every tool call\n'
+      + '       guarded                   default: reads free, in-folder writes free, else ask\n'
+      + '       auto                      act freely; mutating shell still asks (also --auto, --yes)\n'
+      + '       yolo                      never ask anything (also --yolo,\n'
+      + '                                 --dangerously-skip-permissions)\n'
+      + '  --context <tokens>             context window to assume (also $LACLI_CONTEXT_WINDOW,\n'
+      + '                                 "contextWindow" in config); a limit the server reports\n'
+      + '                                 in an error always wins over all three\n'
+      + '  --autocompact, --no-autocompact\n'
+      + '                                 summarize old turns at half the window (on unless\n'
+      + '                                 config "autoCompact" says otherwise)\n',
     );
     return;
   }

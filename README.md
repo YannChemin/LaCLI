@@ -26,8 +26,36 @@ That's the whole interface.
   clipboard (`wl-copy` / `xclip` / OSC 52); `ctrl+p` releases mouse capture so
   you can select transcript text natively, then press it again to get wheel
   scrolling back.
-- **Agentic tools** — read, write, edit, bash, glob, grep, with an approval
-  gate you can toggle off (`/approve`).
+- **Typing while the agent runs** — the prompt stays free: keystrokes edit
+  your draft and never touch the running LLM. `enter` queues the line (it is
+  sent right after the current turn), `esc` / `ctrl+c` interrupt. While an
+  approval is waiting, entry is temporarily disabled until the question is
+  answered (`y` `a` `n` `s`); the pending draft is restored afterwards.
+- **Rolled-up details** — tool output is collapsed to one dim hint line
+  (`└ N lines rolled up`) so file dumps never flood the screen or push the
+  prompt away. Toggle with `/details` or `ctrl+t`, expand just the last call
+  with `/details last`, or start expanded with `"details": true` in config.
+- **Agentic tools** — read, write, edit, bash, glob, grep. Reading and
+  data-gathering are free everywhere (files, git log/status/diff/branch, DB
+  queries, system info, read-only CLI queries); writes inside the launch folder
+  are too. What happens to everything else is yours to choose: see
+  [Approval modes](#approval-modes).
+- **Approval modes** — `plan` (read, never change), `ask` (confirm every
+  call), `guarded` (the default: free reads, free in-folder writes, ask for the
+  rest), `auto` (act, but a mutating shell command still wants a human) and
+  `yolo` (nothing ever asks). Rules in `config.json` override the mode, a
+  remembered `always` answer overrides the default, and a short list of
+  dangerous commands is never skipped automatically. Policies borrowed from
+  [opencode](https://github.com/anomalyco/opencode),
+  [aider](https://github.com/Aider-AI/aider) and
+  [goose](https://github.com/aaif-goose/goose) — see the linked section.
+- **Read-only greenlist** — the full Debian read-only tool surface (≈200
+  commands: `grep`/`rg`/`fd`, `ps`/`lsof`/`journalctl`/`dmesg`, `dig`/`ss`/
+  `ip`, `docker ps`/`kubectl get`/`gh pr list` read verbs, `dpkg -l`/`apt
+  list`/`pip list` queries, …) is auto-approved and completes in the prompt:
+  type a command prefix and press `tab` to insert it (read `git` subcommands
+  complete too). Mutating forms (`rm`, `git push`, `docker rm`, `sed -i`, …)
+  still prompt.
 - **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
   endpoint; switch at any time with `/provider`.
 - **Zero dependencies** — plain Node.js ≥ 18, raw-mode terminal, ANSI
@@ -52,7 +80,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.1.0_all.deb
+sudo dpkg -i dist/lacli_0.2.5_all.deb
 lacli
 ```
 
@@ -68,6 +96,8 @@ lacli -c                   # continue from the latest previous agent session her
 lacli --resume opencode    # continue from the latest OpenCode session here
 lacli "explain this repo"  # start with an initial prompt
 lacli --no-resume          # ignore config.autoResume
+lacli --mode plan          # read and inspect, change nothing
+lacli --auto               # act freely, but mutating shell still asks
 LACLI_THEME=light lacli    # force a theme for this run
 ```
 
@@ -90,9 +120,12 @@ startup.
 | `/theme auto\|dark\|light` | force the color theme |
 | `/compact` | summarize and shrink conversation history |
 | `/save` | save transcript to a file |
-| `/approve` | toggle auto-approve of tool actions |
+| `/mode [plan\|ask\|guarded\|auto\|yolo]` | show or set the approval mode |
+| `/permissions [clear]` | show the rules and remembered grants, or drop them |
+| `/approve` | toggle auto-approve of tool actions (shorthand for `/mode auto`) |
 | `/copy` | copy the last answer to the clipboard |
 | `/mouse [on\|off]` | toggle mouse capture (off = native text selection) |
+| `/details [on\|off\|last]` | roll up / expand tool output details |
 | `/cwd` | show working directory |
 | `/sessions` | list previous agent sessions for this folder |
 | `/resume [source\|id]` | load a previous session |
@@ -104,15 +137,127 @@ startup.
 | Key | Action |
 |---|---|
 | `enter` | send |
-| `tab` / `shift-tab` | complete commands |
+| `tab` / `shift-tab` | complete `/commands` and greenlisted read-only bash commands |
 | `↑` `↓` | history |
 | `ctrl+u` / `ctrl+k` | cut line |
 | `ctrl+y` | copy last answer to clipboard |
 | `ctrl+p` | mouse capture off (select text with the mouse) / back on |
+| `ctrl+t` | roll up / expand tool output details |
+| `enter` (while running) | queue the line; it runs after the current turn (Esc still interrupts) |
+| `y` `a` `n` `s` (while an approval waits) | run once · always remember · decline · skip the rest of this answer |
 | `ctrl+l` | redraw |
 | `esc` | interrupt |
 | `ctrl+d` / `ctrl+c` | quit (on empty line) |
 | `ctrl+z` | suspend |
+
+## Approval modes
+
+A **mode** is the default posture, a **rule** is what you wrote down, a **grant**
+is what you answered `a` to. They are consulted in that order, and one thing
+outranks all three.
+
+| Mode | What it does |
+|---|---|
+| `plan` | reads, searches and read-only commands run; anything that changes something is refused without asking, and the model is told to describe the change instead of attempting it |
+| `ask` | every tool call is confirmed, reads included — and a blank line means yes |
+| `guarded` | the default: reading and querying free, writes inside the launch folder free, everything else asks |
+| `auto` | acts without asking, except a mutating shell command, which still wants a human |
+| `yolo` | never asks, not even for the floor below; the transcript still records what it stepped over |
+
+`/mode <name>` switches and remembers it. `--mode <name>`, `$LACLI_MODE` and
+`"mode"` in the config pick one at startup; `--plan`, `--ask`, `--auto`,
+`--yes`, `--yes-always`, `--yolo` and `--dangerously-skip-permissions` are
+accepted as spellings of the same five, and `/approve` still toggles
+`guarded` ↔ `auto` the way it always did (an old `"autoApprove": true` config
+keeps working as `auto`).
+
+### The prompt
+
+```
+?  allow bash: git push origin main? [y/a/n/s]
+  a → always: git push *
+```
+
+| Key | Meaning |
+|---|---|
+| `y` | run this one |
+| `a` | run it, and remember the pattern shown so its family never asks again |
+| `n` | decline this one |
+| `s` | decline this one and the rest of this answer (the turn keeps going) |
+| `enter` | the mode's default: yes in `ask`, no everywhere else |
+
+The prompt says what it is asking about: a risk the floor spotted, or the third
+identical call in a row. Those two offer no `a` — there is nothing general to
+learn from them. Neither does a command LaCLI cannot summarise (one with
+`$( … )`, a redirection, or an unbalanced quote), because no pattern describes it.
+
+`a` on a write remembers that one file, not the write tool. `a` on a read or a
+search remembers the folder.
+
+### Rules
+
+`permissions` in `~/.config/lacli/config.json` maps each tool to effects on what
+a call touches: a bash subcommand, a path, or `server:tool` for MCP. **Last
+match wins, and no match means ask.**
+
+```json
+{
+  "mode": "guarded",
+  "permissions": {
+    "bash": {
+      "git *": "allow",
+      "git push *": "ask",
+      "npm run *": "allow",
+      "rm *": "deny"
+    },
+    "edit": { "src/*": "allow", "*.env": "deny" },
+    "mcp_call": { "*": "allow", "theirserver:*": "deny" }
+  }
+}
+```
+
+`*` spans anything (including `/`), `?` is one character, and a trailing `" *"`
+also matches the bare prefix, so `git status *` covers plain `git status`. A
+compound command is judged one subcommand at a time: `ls && rm -rf build` is
+asked about as `rm`, not as `ls`. A denial that covers a whole tool removes it
+from what the model is offered at all, so it does not keep reaching for it.
+
+### Grants
+
+Answering `a` writes `~/.config/lacli/permissions.json`, kept out of your config
+so a stray keystroke can never clobber your provider settings:
+
+```json
+{ "permissions": [{ "action": "bash", "resource": "git push *", "effect": "allow" }] }
+```
+
+A grant settles an `ask` and nothing else: it cannot undo a `deny` you wrote,
+and it is consulted *before* the read-only classifier, so your own answer always
+beats an inferred one. `/permissions` shows the whole picture — mode, config
+rules, grants — and `/permissions clear` drops the grants. A grants file LaCLI
+cannot parse is left exactly as it is, unapplied, and the session says so
+instead of silently starting over.
+
+### The floor
+
+Some commands are never run on an inferred or blanket yes: `sudo`, a remote
+script piped into a shell, `dd` to a block device, a recursive delete of `/` or
+`$HOME`, a forced or hook-skipping `git push`, `git reset --hard`, `DROP TABLE`,
+`shutdown`, disabling services… They ask in every mode. `yolo` is the only way
+to step over them, and the tool line then records what was stepped over.
+
+If no approval is possible at all — input is piped, or nothing is there to
+answer — an `ask` becomes a refusal with the reason in the transcript, never a
+silent wait.
+
+**Where this comes from.** The rule algebra (`{action, resource, effect}`, last
+match wins, no match means ask, saved approvals as a fallback that cannot undo an
+authored deny) is [opencode](https://github.com/anomalyco/opencode)'s. The three
+postures with human answers outranking inferred ones, a security layer that
+overrides even `auto`, and the "do not retry" decline text are
+[goose](https://github.com/aaif-goose/goose)'s. The yes-default prompt, the one
+command class no blanket mode may cover, and `(a)ll` / `(s)kip all` grouping are
+[aider](https://github.com/Aider-AI/aider)'s.
 
 ## Providers & keys
 
@@ -209,6 +354,8 @@ src/theme.js      GNOME theme detection + live monitoring
 src/config.js     providers, config persistence, model discovery
 src/llm.js        streaming chat (OpenAI-compatible + Anthropic)
 src/tools.js      agent tools (read/write/edit/bash/glob/grep)
+src/approval.js   read-only command classifier (what counts as harmless bash)
+src/policy.js     approval modes, rules, grants, risk floor
 src/terminal.js   raw-mode terminal, key decoding, line editor
 src/renderer.js   append-only transcript, markdown rendering
 src/clipboard.js  system clipboard (wl-copy/xclip/xsel, OSC 52 fallback)

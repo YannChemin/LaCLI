@@ -1,3 +1,39 @@
+lacli (0.2.5) unstable; urgency=medium
+
+  * Roll up tool output by default to a single dim hint line so file dumps
+    never saturate the screen or push the prompt to the top. /details or
+    Ctrl+T expands/collapses all details, /details last toggles just the
+    latest call, config "details": true (or LACLI_DETAILS=1) starts expanded.
+  * Sanitize every rendered line: expand tabs to fixed 8-column stops, drop
+    CR/control chars and foreign cursor/erase escape sequences from raw tool
+    output, and clamp every drawn row to cols-1 so the terminal never
+    auto-wraps and scrolls the prompt away.
+  * Decode Ctrl+P, Ctrl+T and Ctrl+Y in the terminal key map.
+  * Busy indicator switches from "thinking" to "asking" while a y/N tool
+    approval is waiting for user input.
+  * Typing while the LLM runs now edits the prompt freely instead of being
+    swallowed or interrupting the run; Enter queues the line for the next
+    turn, Esc/Ctrl+C still interrupt. A y/N approval becomes a modal
+    entry: the command prompt is disabled until y or n is keyed in, then
+    typing (and any pending draft) is re-enabled.
+  * Shorten the prompt placeholder to "ask anything — /help for commands";
+    the provider/model it used to repeat are already on the status line.
+  * Greenlist the full Debian read-only tool surface (~200 commands) in
+    src/approval.js (READONLY_COMMANDS): all are auto-approved for bash and
+    now complete in the prompt. Per-command guards keep read verbs allowed
+    and write verbs prompting (tar -t vs -c, docker ps vs rm, dpkg -l vs -i,
+    gh pr list vs merge, psql SELECT vs DROP, ip show vs set, …). Ambiguous
+    short flags are no longer blanket-blocked, so grep -o/-w, find -o,
+    wc -w, ping -w and curl -w are auto-approved; the write meanings of -o
+    are still caught (curl -o, sort -o).
+  * Prompt completion: bashCompleter offers the greenlisted read-only tools
+    at the first word and read git subcommands at the second; tab inserts a
+    single candidate or cycles the highlight. LineEditor.acceptCompletion is
+    now word-aware (matchStart/matchEnd) so completions replace just the
+    token instead of the whole line.
+
+ -- Yann Chemin <yann.chemin@example.com>  Wed, 23 Dec 2026 12:00:00 +0000
+
 lacli (0.2.3) unstable; urgency=medium
 
   * Cross-agent resume: -c/--continue/-r/--resume discovers previous
@@ -5,6 +41,9 @@ lacli (0.2.3) unstable; urgency=medium
     the launch folder, evaluates recency and folder relevance, and
     continues from the latest one. /sessions lists candidates, /resume
     picks a source/id, and config.autoResume enables it by default.
+  * Auto-approve all read-only/querying bash commands (git log/status/
+    diff/branch, file and DB queries, system info, read-only inline
+    scripts); only writes and state-changing commands still prompt.
 
  -- Yann Chemin <yann.chemin@example.com>  Wed, 23 Dec 2026 10:00:00 +0000
 

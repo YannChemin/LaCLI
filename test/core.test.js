@@ -1,14 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Terminal, LineEditor } from '../src/terminal.js';
-import { Renderer, visibleWidth, renderMarkdown } from '../src/renderer.js';
+import { App, shrinkForSummary } from '../src/app.js';
+import { Renderer, visibleWidth, renderMarkdown, sanitizeLine } from '../src/renderer.js';
 import { themeFor, mix, paint, PALETTES } from '../src/theme.js';
 import { globToRegExp, runTool, TOOL_DEFS } from '../src/tools.js';
-import { buildCommands, slashCompleter } from '../src/commands.js';
+import { buildCommands, slashCompleter, bashCompleter } from '../src/commands.js';
+import { Policy, Grants, grantsStore, MODES, modeNamed, match as wildcardMatch, expandPermissions, expandActionRules, floorHit, commandSavePattern, requestFor, inferredAllow } from '../src/policy.js';
+import { commandSegments } from '../src/approval.js';
+import {
+  estimateTokens, contextWindowFor, contextLimitFromError, isContextOverflow,
+  shouldCompact, formatTokens, DEFAULT_CONTEXT,
+} from '../src/context.js';
 
 // --- helpers ----------------------------------------------------------------
 
@@ -21,10 +28,15 @@ class MockTerm {
     this.row = 0;
     this.col = 0;
     this.cursor = null; // last position the renderer parked the caret at
+    this.overflow = false; // a write exceeded the row width (would autowrap/scroll)
+    this.badEscapes = false; // a non-SGR escape reached the terminal
   }
 
   write(s) {
-    const plain = s.replace(/\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07|\x1b[=>]/g, '');
+    const nonSgr = s.replace(/\x1b\[[0-9;]*m/g, '');
+    if (/\x1b/.test(nonSgr)) this.badEscapes = true;
+    const plain = nonSgr.replace(/\x1b\][^\x07]*\x07|\x1b[=>]/g, '');
+    if (this.col + plain.length > this.cols) this.overflow = true;
     for (const ch of plain) {
       if (this.col < this.grid[this.row].length) this.grid[this.row][this.col] = ch;
       this.col += 1;
@@ -100,6 +112,14 @@ test('Terminal: multiline/newline keys and paste are safe', () => {
   // Confirm the paste text was preserved.
   const texts = events.filter((e) => e.key === 'chars').map((e) => e.text);
   assert.deepEqual(texts, ['line1', 'line2']);
+});
+
+test('Terminal: ctrl+p, ctrl+t and ctrl+y decode', () => {
+  const t = new Terminal();
+  const events = [];
+  t.onKey((ev) => events.push(ev.key));
+  t._dispatch('\x10\x14\x19');
+  assert.deepEqual(events, ['ctrl-p', 'ctrl-t', 'ctrl-y']);
 });
 
 test('Terminal: scroll keys and mouse wheel decode', () => {
@@ -198,6 +218,65 @@ test('Renderer: long prompt wraps and the caret follows the wrapped row', () => 
   for (let i = 0; i < term.rows; i++) {
     assert.ok(visibleWidth(term.grid[i].join('')) <= term.cols);
   }
+});
+
+test('Renderer: raw tool output cannot corrupt display or move the prompt', () => {
+  // Tabs, CR and embedded CSI cursor/erase sequences from `cat`/`sed` of
+  // source files used to overflow rows and scroll the prompt to the top.
+  const dirty = [
+    '  │ \t'.repeat(12) + 'count floats: as IEEE half',
+    '  │ \x1b[2J\x1b[1;1H\x1b[?25lassert old_init in s\rreal text',
+    '  │ \x1b]0;window title\x07a profile ("cpu", "igpu") as its enum value;',
+    '  │ \x1b[31mocl_alloc\x1b[0m comment\x1b[2K',
+    "  │ ocl_upload\x1b[1A\x1b[8;1H\x1b[3~'final endif'",
+  ].join('\n');
+
+  assert.equal(sanitizeLine('a\tb\tc'), 'a       b       c');
+  assert.equal(sanitizeLine('\x1b[2J\x1b[1;1H\x1b[0mhi\r'), '\x1b[0mhi');
+  assert.equal(sanitizeLine('a\x1b]0;title\x07b'), 'ab');
+
+  const term = new MockTerm(80, 24);
+  const r = new Renderer(term, {});
+  r.appendText(dirty);
+  r.setStatus('blablador · alias-code · dark · select');
+  r.setPrompt('❯ model alias-code', 18);
+  assert.equal(term.overflow, false, 'no drawn row may overflow cols');
+  assert.equal(term.badEscapes, false, 'no foreign escape may reach the terminal');
+  assert.ok(term.line(23).includes('❯ model alias-code'), 'prompt stays at the bottom');
+  assert.ok(term.line(22).includes('─'));
+  assert.ok(term.line(24).includes('blablador'));
+  for (let i = 0; i < term.rows; i++) {
+    assert.ok(visibleWidth(term.grid[i].join('')) <= term.cols);
+  }
+});
+
+test('Renderer: tool output rolls up to a hint and expands on demand', () => {
+  const term = new MockTerm(80, 24);
+  const r = new Renderer(term, {});
+  const countLine = (needle) => r.lines.filter((l) => l.includes(needle)).length;
+  const out = Array.from({ length: 40 }, (_, i) => `  │ file line ${i}`);
+  r.appendTool('  ⚙ cat big.c', out);
+  r.appendTool('  ⚙ git status', ['  │ clean']);
+  assert.equal(term.overflow, false);
+  assert.equal(term.badEscapes, false);
+  assert.equal(countLine('  ⚙ cat big.c'), 1);
+  assert.equal(countLine('  │ file line 0'), 0, 'details rolled up by default');
+  assert.equal(countLine('40 lines rolled up'), 1);
+
+  r.setDetails(true);
+  assert.equal(countLine('  │ file line 0'), 1, 'expanded on /details');
+  assert.equal(countLine('  │ clean'), 1);
+  assert.equal(term.overflow, false);
+
+  r.setDetails(false);
+  assert.equal(countLine('  │ file line 0'), 0, 'rolled back up');
+
+  r.toggleLastTool();
+  assert.equal(countLine('  │ clean'), 1, '/details last expands one block');
+  assert.equal(countLine('  │ file line 0'), 0);
+
+  r.clearTranscript();
+  assert.equal(countLine('  ⚙ cat big.c'), 0);
 });
 
 test('Renderer: transcript scrolls back and follows new content', () => {
@@ -421,6 +500,395 @@ test('config: user-defined providers merge into the registry', async () => {
   assert.equal('z' in bad, false);
 });
 
+// --- read-only bash approval ------------------------------------------------
+
+test('approval: all read-only / querying bash commands are auto-allowed', async () => {
+  const { isReadOnlyBash } = await import('../src/approval.js');
+  const allowed = [
+    'cd ~/dev/i.matching.opencl && git log --oneline -3 && git status --short | head -20 && git branch --show-current',
+    'git diff --stat && git show --stat HEAD',
+    'git config --get user.name',
+    'git remote -v',
+    'git worktree list',
+    'git stash list',
+    'find . -maxdepth 2 -type f -name "*.js" -print | sort | head -30',
+    'sqlite3 -readonly /tmp/x.db "select count(*) from t"',
+    'sqlite3 /tmp/x.db "SELECT id FROM sessions LIMIT 5"',
+    'python3 -c "import json; d=json.load(open(\'/tmp/a.json\')); print(len(d))"',
+    'node -e "console.log(process.version)"',
+    'gsettings get org.gnome.desktop.interface color-scheme',
+    'curl -s http://localhost:9200/_cat/indices',
+    'ls -la /home/yann/dev | grep LaCLI',
+    'xerj search "approval" --prefix dev-LaCLI',
+    'sed -n "1,20p" README.md',
+    'cat package.json | jq .version',
+  ];
+  for (const cmd of allowed) {
+    assert.equal(isReadOnlyBash(cmd), true, `should allow: ${cmd}`);
+  }
+
+  const denied = [
+    'git commit -am "x"',
+    'git push origin main',
+    'git branch -D old',
+    'git config --global user.name "x"',
+    'rm -rf /tmp/foo',
+    'echo hi > /tmp/out.txt',
+    'cat README.md >> notes.txt',
+    'curl -X POST http://localhost:9200/idx -d "{}"',
+    'curl -o out.html https://example.com',
+    'wget https://example.com/file',
+    'python3 -c "open(\'/tmp/x\', \'w\').write(\'a\')"',
+    'python3 -c "import os; os.remove(\'/tmp/x\')"',
+    'python3 script.py',
+    'node bin/lacli.js',
+    'sed -i "s/a/b/" file.txt',
+    'make install',
+    'sudo systemctl restart foo',
+    'git log && rm -rf .git',
+    'find . -delete',
+    'sqlite3 db.sqlite "DROP TABLE t"',
+    'FOO=bar git status',
+    'git log $(rm -rf /tmp/x)',
+  ];
+  for (const cmd of denied) {
+    assert.equal(isReadOnlyBash(cmd), false, `should deny: ${cmd}`);
+  }
+});
+
+test('approval: greenlisted read-only tools and their guards', async () => {
+  const { isReadOnlyBash, READONLY_COMMANDS, isReadonlyCommand } = await import('../src/approval.js');
+
+  // The greenlist is exported, sized, and drives the classifier.
+  assert.ok(READONLY_COMMANDS.length > 120, 'greenlist covers the Debian read-only surface');
+  assert.ok(isReadonlyCommand('grep') && isReadonlyCommand('journalctl') && isReadonlyCommand('git'));
+  assert.ok(!isReadonlyCommand('rm') && !isReadonlyCommand('vim'));
+  // unguarded greenlisted tools are auto-allowed on their own
+  for (const name of ['grep', 'cat', 'ls', 'head', 'tail', 'find', 'ps', 'df', 'du', 'uname', 'date']) {
+    assert.equal(isReadOnlyBash(name), true, `greenlisted command should be allowed: ${name}`);
+  }
+
+  const allowed = [
+    // ambiguous short flags are read-only and must not be blocked
+    'grep -o foo file.txt', 'grep -w foo file.txt', 'wc -w file.txt',
+    'find . -name a -o -name b', 'ping -c 1 -w 2 example.com',
+    'curl -w %{http_code} -s http://x', 'sort -n f | uniq -c',
+    // package queries
+    'dpkg -l', 'dpkg -S bash', 'apt list --installed', 'apt search foo',
+    'pip list', 'pip3 freeze', 'npm ls', 'npm view lodash version', 'rpm -qa',
+    // archive readers
+    'tar -tf x.tar.gz', 'unzip -l x.zip', 'unzip -p x.zip f', 'cpio -t',
+    // awk / sed stay read-only
+    'awk \'{print $1}\' f',
+    // containers / k8s / gh read verbs
+    'docker ps', 'docker system df', 'docker network ls', 'kubectl get pods',
+    'kubectl config current-context', 'gh pr list', 'gh api repos/x/y',
+    'gh auth status', 'gh run list', 'helm list',
+    // DB clients (read statements only)
+    'psql -c "SELECT 1"', 'mysql -e "SHOW TABLES"', 'redis-cli get k',
+    // system / network reads
+    'ip link show', 'ifconfig', 'hostname -i', 'hostnamectl status',
+    'systemctl status foo', 'systemctl list-units', 'nmcli device show',
+    'tcpdump -i eth0 -c 1', 'sysctl -a', 'sysctl vm.swappiness',
+    'fsck -n /dev/sda1', 'fdisk -l', 'tune2fs -l /dev/sda1', 'hdparm -i /dev/sda',
+    'fuser 80/tcp', 'gio list x', 'xdg-mime query default x',
+    'loginctl list-sessions', 'udevadm info /dev/sda', 'resolvectl status',
+    'journalctl -u x -n 5', 'man 8 ls', 'git worktree list',
+  ];
+  for (const cmd of allowed) {
+    assert.equal(isReadOnlyBash(cmd), true, `should allow: ${cmd}`);
+  }
+
+  const denied = [
+    // editors / wrappers / dual-use network tools
+    'vim file.txt', 'nano x', 'emacs x', 'watch ls', 'time rm x',
+    'nice rm x', 'flock /tmp/x ls', 'parallel ls ::: a', 'command rm x',
+    'tmux new', 'screen -x', 'script -c x', 'unshare ls', 'nc host 80',
+    'socat - x', 'dbus-send --system x',
+    // package / builder mutations
+    'dpkg -i x.deb', 'apt install x', 'apt update', 'rpm -ivh x',
+    'pip install x', 'npm install x', 'Rscript -e "1"', 'R -e "1"',
+    // archive / compressor writes
+    'tar -cf x.tar d', 'tar -xf x.tar', 'unzip x.zip', 'gzip f',
+    'zip x.zip f', 'cpio -i', 'split f x',
+    // -o write forms
+    'sort -o out f', 'curl -o out.html http://x',
+    // container / k8s / gh mutations
+    'docker rm x', 'docker run x', 'docker compose up', 'kubectl delete pod x',
+    'kubectl apply -f x', 'gh pr merge 1', 'gh repo delete x',
+    'gh api -X POST x', 'gh auth login', 'helm install x',
+    // DB mutations
+    'psql -c "DROP TABLE x"', 'psql', 'mysql -e "DELETE FROM x"',
+    'redis-cli set k v', 'redis-cli flushall',
+    // system / network mutations
+    'ip link set eth0 up', 'ifconfig eth0 up', 'hostname mybox',
+    'hostnamectl set-hostname x', 'systemctl restart foo', 'systemctl stop x',
+    'nmcli radio wifi off', 'tcpdump -w x.pcap', 'sysctl -w vm.swappiness=1',
+    'sysctl vm.swappiness=10', 'fsck /dev/sda1', 'fdisk /dev/sda',
+    'tune2fs -i 1 /dev/sda1', 'hdparm -S60 /dev/sda', 'fuser -k 80/tcp',
+    'gio trash x', 'xdg-mime install x', 'loginctl terminate-user x',
+    'udevadm trigger', 'resolvectl dns x',
+    // awk that spawns / writes
+    'awk \'{system("rm")}\'',
+  ];
+  for (const cmd of denied) {
+    assert.equal(isReadOnlyBash(cmd), false, `should deny: ${cmd}`);
+  }
+});
+
+test('completion: greenlisted bash commands and git subcommands complete', () => {
+  const complete = bashCompleter();
+  const labels = (v, cur) => complete(v, cur).map((i) => i.label);
+
+  // prefix completion of the first word
+  assert.ok(labels('gre').includes('grep'));
+  assert.ok(labels('journ').includes('journalctl'));
+  assert.ok(labels('ca').includes('cat'));
+  // exact match and 1-char prefixes are suppressed (no noise)
+  assert.deepEqual(labels('grep'), []);
+  assert.deepEqual(labels('g'), []);
+  // natural language and slash lines are untouched
+  assert.deepEqual(labels('hello world'), []);
+  assert.deepEqual(labels('/he'), []);
+  // arguments are not completed
+  assert.deepEqual(labels('grep -o x', 8), []);
+  // git subcommands complete at the second word
+  assert.ok(labels('git l').includes('log'));
+  assert.ok(labels('git l').includes('ls-files'));
+  assert.deepEqual(labels('git log'), []);
+  assert.deepEqual(labels('docker ps'), []);
+  // word-aware match range for insertion
+  const [item] = complete('gre');
+  assert.equal(item.insert, 'grep ');
+  assert.equal(item.matchStart, 0);
+  assert.equal(item.matchEnd, 3);
+});
+
+test('completion: Tab inserts the candidate (word-aware accept)', () => {
+  const ed = new LineEditor({
+    history: [],
+    onComplete: (value, cursor) => bashCompleter()(value, cursor),
+  });
+  ed.insert('gre');
+  ed.requestCompletion();
+  assert.ok(ed.completion, 'menu opens while typing');
+  assert.ok(ed.acceptCompletion(), 'tab accepts');
+  assert.equal(ed.value, 'grep ');
+  assert.equal(ed.cursor, 5);
+
+  // slash completion still replaces the whole line (items carry no match range)
+  const ed2 = new LineEditor({
+    history: [],
+    onComplete: () => [{ label: '/details', insert: '/details ', description: 'roll up' }],
+  });
+  ed2.insert('/dep');
+  ed2.requestCompletion();
+  assert.ok(ed2.acceptCompletion());
+  assert.equal(ed2.value, '/details ');
+  assert.equal(ed2.cursor, 9);
+});
+
+/** A real policy with no remembered grants, wired to the repo folder. */
+function testPolicy(mode = 'guarded') {
+  return new Policy({
+    mode,
+    rules: [],
+    grants: { load: () => ({ permissions: [] }), save: () => true },
+    cwd: '/home/yann/dev/LaCLI',
+    interactive: true,
+  });
+}
+
+/** Minimal App wired to a mock terminal (no stdin, no config, no LLM). */
+function makeRunningApp(App, term, renderer) {
+  const app = Object.create(App.prototype);
+  app.cfg = { mode: 'guarded', autoApprove: false, zen: false, provider: 'custom', modelId: 'test-model' };
+  app.policy = testPolicy('guarded');
+  app.grants = app.policy.grants;
+  app.palette = renderer.p;
+  app.renderer = renderer;
+  app.term = term;
+  app.cwd = '/home/yann/dev/LaCLI';
+  app.editor = new LineEditor({ history: [] });
+  app.commands = [];
+  app.slashComplete = () => [];
+  app.usage = { prompt: 0, completion: 0 };
+  app.mouse = false;
+  app.messages = [];
+  app.transcriptLog = [];
+  app.sessionId = 'test-session';
+  app.running = true;
+  app.awaitingApproval = false;
+  app.queuedInputs = [];
+  app.abort = null;
+  return app;
+}
+
+test('approval: busy indicator says "asking" while waiting for a decision', async () => {
+  const term = new MockTerm(80, 24);
+  term._listener = null;
+  const r = new Renderer(term, {});
+  const calls = [];
+  const origSetBusy = r.setBusy.bind(r);
+  r.setBusy = (...a) => { calls.push(a); origSetBusy(...a); };
+  const app = Object.create(App.prototype);
+  app.cfg = { mode: 'guarded', autoApprove: false, zen: false, provider: 'custom', modelId: 'test-model' };
+  app.policy = testPolicy('guarded');
+  app.grants = app.policy.grants;
+  app.palette = r.p;
+  app.renderer = r;
+  app.term = term;
+  app.cwd = '/home/yann/dev/LaCLI';
+  app.editor = new LineEditor({ history: [] });
+  app.running = true;
+
+  app.editor.insert('draft command');
+  const pending = app.confirmTool('write', 'write /tmp/outside.txt', { path: '/tmp/outside.txt' });
+  assert.deepEqual(calls.at(-1), [true, 'asking']);
+  assert.equal(app.awaitingApproval, true, 'authorization is modal');
+  const screen = () => term.grid.map((row) => row.join('')).join('\n');
+  assert.ok(screen().includes('asking'), 'busy line shows asking');
+  assert.ok(screen().includes('[y/a/n/s]'), 'confirmation prompt offers always');
+  assert.ok(screen().includes('waiting for approval'), 'prompt entry shows disabled');
+  // Keys during the modal do not reach the prompt and do not answer.
+  term._listener({ key: 'chars', text: 'junk' });
+  term._listener({ key: 'backspace' });
+  assert.equal(app.editor.value, 'draft command');
+  assert.deepEqual(calls.at(-1), [true, 'asking']);
+  // app.onKey is inert while the modal is up.
+  const prevListener = term._listener;
+  app.onKey({ key: 'char', char: 'x' });
+  assert.equal(term._listener, prevListener);
+  assert.equal(app.editor.value, 'draft command');
+  term._listener({ key: 'char', char: 'y' });
+  assert.equal(await pending, true);
+  assert.equal(app.awaitingApproval, false, 'modal released after y');
+  assert.deepEqual(calls.at(-1), [true, 'thinking']);
+  assert.equal(app.editor.value, 'draft command', 'pending draft restored');
+});
+
+test('approval: `a` at the prompt grants always and writes the rule down', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lacli-modal-'));
+  const file = join(dir, 'permissions.json');
+  const term = new MockTerm(80, 24);
+  term._listener = null;
+  const r = new Renderer(term, {});
+  const app = makeRunningApp(App, term, r);
+  app.grants = new Grants(grantsStore(file));
+  app.policy = new Policy({ mode: 'guarded', rules: [], grants: app.grants, cwd: app.cwd, interactive: true });
+
+  const args = { command: 'git push origin main' };
+  const pending = app.confirmTool('bash', 'bash git push origin main', args);
+  const screen = () => term.grid.map((row) => row.join('')).join('\n');
+  assert.ok(screen().includes('a → always: git push *'), 'the answer shows what it would grant');
+  term._listener({ key: 'char', char: 'a' });
+  assert.equal(await pending, true);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).permissions,
+    [{ action: 'bash', resource: 'git push *', effect: 'allow' }]);
+  assert.equal(app.policy.decide('bash', args).effect, 'allow', 'settled from then on');
+});
+
+test('approval: `s` skips the rest of the turn, `n` only declines one call', async () => {
+  const term = new MockTerm(80, 24);
+  term._listener = null;
+  const r = new Renderer(term, {});
+  const app = makeRunningApp(App, term, r);
+
+  const first = app.confirmTool('bash', 'bash git push', { command: 'git push' });
+  term._listener({ key: 'char', char: 'n' });
+  assert.equal(await first, false);
+  assert.equal(app.policy.decide('bash', { command: 'git push' }).effect, 'ask', 'still asks again');
+
+  const second = app.confirmTool('bash', 'bash git push', { command: 'git push' });
+  term._listener({ key: 'char', char: 's' });
+  assert.equal(await second, false);
+  const d = app.policy.decide('bash', { command: 'git push' });
+  assert.equal(d.effect, 'deny');
+  assert.match(d.reason, /skipped/);
+  app.policy.resetTurn();
+  assert.equal(app.policy.decide('bash', { command: 'git push' }).effect, 'ask', 'next message resets it');
+});
+
+test('approval: a blank line takes the mode default — yes in ask, no elsewhere', async () => {
+  const term = new MockTerm(80, 24);
+  term._listener = null;
+  const r = new Renderer(term, {});
+
+  const asking = makeRunningApp(App, term, r);
+  asking.policy = testPolicy('ask');
+  const yesByDefault = asking.confirmTool('read', 'read src/app.js', { path: 'src/app.js' });
+  const screen1 = term.grid.map((row) => row.join('')).join('\n');
+  assert.ok(screen1.includes('[Y/a/n/s]'), 'ask mode shows the yes default: '
+    + screen1.split('\n').filter((l) => l.includes('allow')).join('|'));
+  term._listener({ key: 'enter' });
+  assert.equal(await yesByDefault, true, 'Enter accepts in ask mode');
+
+  const guarded = makeRunningApp(App, term, r);
+  const noByDefault = guarded.confirmTool('bash', 'bash git push', { command: 'git push' });
+  assert.ok(term.grid.map((row) => row.join('')).join('\n').includes('[y/a/n/s]'), 'guarded defaults to no');
+  term._listener({ key: 'enter' });
+  assert.equal(await noByDefault, false, 'Enter declines in guarded mode');
+});
+
+test('approval: the risk floor shows why, and offers no always answer', async () => {
+  const term = new MockTerm(80, 24);
+  term._listener = null;
+  const r = new Renderer(term, {});
+  const app = makeRunningApp(App, term, r);
+  app.policy = testPolicy('auto');
+  const pending = app.confirmTool('bash', 'bash sudo rm -rf /', { command: 'sudo rm -rf /' });
+  const screen = term.grid.map((row) => row.join('')).join('\n');
+  assert.ok(screen.includes('[y/N]'), 'no a offered for a flagged command');
+  assert.ok(screen.includes('delete of a home or root path'), 'says what it spotted: ' + screen);
+  term._listener({ key: 'char', char: 'y' });
+  assert.equal(await pending, true, 'an explicit yes is still accepted');
+});
+
+test('approval: prompt typing queues input while the LLM runs', () => {
+  const term = new MockTerm(80, 24);
+  term._listener = () => {};
+  const r = new Renderer(term, {});
+  const app = makeRunningApp(App, term, r);
+  let aborted = 0;
+  app.abort = { abort: () => { aborted += 1; } };
+
+  app.onKey({ key: 'chars', text: 'hello' });
+  app.onKey({ key: 'char', char: ' ' });
+  app.onKey({ key: 'chars', text: 'world' });
+  app.onKey({ key: 'backspace' });
+  app.onKey({ key: 'char', char: '!' });
+  assert.equal(app.editor.value, 'hello worl!');
+  assert.equal(aborted, 0, 'typing must not touch the running LLM');
+  assert.equal(app.queuedInputs.length, 0);
+
+  app.onKey({ key: 'enter' });
+  assert.equal(app.editor.value, '');
+  assert.deepEqual(app.queuedInputs, ['hello worl!'], 'Enter queues the line');
+  assert.equal(aborted, 0, 'Enter queues instead of interrupting');
+
+  app.onKey({ key: 'escape' });
+  assert.equal(aborted, 1, 'Esc still interrupts');
+});
+
+test('approval: queued input runs after the current loop finishes', async () => {
+  const term = new MockTerm(80, 24);
+  term._listener = () => {};
+  const r = new Renderer(term, {});
+  const app = makeRunningApp(App, term, r);
+  app.turn = async () => 'done';
+  app.saveSession = () => {};
+  app.repairToolCalls = () => {};
+  const submitted = [];
+  app.onSubmit = async (text) => { submitted.push(text); };
+  app.queuedInputs = ['first queued', 'second queued'];
+  await app.agentLoop();
+  assert.equal(app.running, false);
+  assert.deepEqual(submitted, [], 'nothing submitted mid-loop');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(submitted, ['first queued'], 'queue drains after the loop');
+  assert.deepEqual(app.queuedInputs, ['second queued']);
+});
+
 // --- cross-agent resume -----------------------------------------------------
 
 test('resume: discovers LaCLI, Claude, Vibe, Goose and Aider caches for cwd', async () => {
@@ -551,4 +1019,467 @@ test('resume: CLI flags parse --continue/-c/--resume/-r and source filter', asyn
   assert.equal(parseArgs(['--continue=claude', 'do work']).initialPrompt, 'do work');
   assert.equal(parseArgs(['--no-resume']).noResume, true);
   assert.equal(parseArgs(['--theme=light']).theme, 'light');
+});
+// --- approval modes and rules ----------------------------------------------
+
+const MEM = () => ({ load: () => ({ permissions: [] }), save: () => true });
+const pol = (mode, extra = {}) => new Policy({
+  mode, rules: [], grants: MEM(), cwd: '/home/yann/dev/LaCLI', interactive: true, ...extra,
+});
+const effect = (p, action, args) => p.decide(action, args).effect;
+
+test('modes: the five postures differ exactly as documented', () => {
+  const read = ['read', { path: 'src/app.js' }];
+  const inWrite = ['write', { path: 'src/new.js' }];
+  const outWrite = ['write', { path: '/tmp/outside.js' }];
+  const roBash = ['bash', { command: 'git status' }];
+  const mutBash = ['bash', { command: 'git push origin main' }];
+
+  assert.deepEqual(
+    [read, inWrite, outWrite, roBash, mutBash].map(([a, g]) => effect(pol('plan'), a, g)),
+    ['allow', 'deny', 'deny', 'allow', 'deny'], 'plan never changes anything');
+  assert.deepEqual(
+    [read, inWrite, outWrite, roBash, mutBash].map(([a, g]) => effect(pol('ask'), a, g)),
+    ['ask', 'ask', 'ask', 'ask', 'ask'], 'ask confirms every call');
+  assert.deepEqual(
+    [read, inWrite, outWrite, roBash, mutBash].map(([a, g]) => effect(pol('guarded'), a, g)),
+    ['allow', 'allow', 'ask', 'allow', 'ask'], 'guarded is the historical default');
+  assert.deepEqual(
+    [read, inWrite, outWrite, roBash, mutBash].map(([a, g]) => effect(pol('auto'), a, g)),
+    ['allow', 'allow', 'allow', 'allow', 'ask'], 'auto still asks for mutating shell');
+  assert.deepEqual(
+    [read, inWrite, outWrite, roBash, mutBash].map(([a, g]) => effect(pol('yolo'), a, g)),
+    ['allow', 'allow', 'allow', 'allow', 'allow'], 'yolo asks nothing');
+});
+
+test('modes: plan hides the mutating tools from the model entirely', () => {
+  const names = pol('plan').visibleTools(TOOL_DEFS).map((t) => t.name);
+  assert.ok(!names.includes('write'), 'write is gone');
+  assert.ok(!names.includes('edit'), 'edit is gone');
+  assert.ok(names.includes('read') && names.includes('grep'), 'reading stays');
+  assert.ok(names.includes('bash'), 'read-only bash stays available in plan');
+  assert.deepEqual(pol('yolo').visibleTools(TOOL_DEFS).map((t) => t.name),
+    TOOL_DEFS.map((t) => t.name), 'yolo hides nothing');
+});
+
+test('modes: aliases used by the other agents resolve to LaCLI names', () => {
+  assert.equal(modeNamed('approve').name, 'ask');
+  assert.equal(modeNamed('smart_approve').name, 'guarded');
+  assert.equal(modeNamed('never_ask').name, 'auto');
+  assert.equal(modeNamed('read-only').name, 'plan');
+  assert.equal(modeNamed('dangerously-skip-permissions').name, 'yolo');
+  assert.equal(modeNamed('nonsense'), null);
+  assert.deepEqual(MODES.map((m) => m.name), ['plan', 'ask', 'guarded', 'auto', 'yolo']);
+});
+
+test('rules: last match wins, no match asks, deny beats ask beats allow', () => {
+  const p = pol('guarded', { rules: expandPermissions({ bash: { 'git *': 'allow', 'git push *': 'deny' } }) });
+  assert.equal(effect(p, 'bash', { command: 'git log' }), 'allow');
+  assert.equal(effect(p, 'bash', { command: 'git push origin main' }), 'deny', 'later rule wins');
+  assert.equal(effect(p, 'bash', { command: 'rm -rf build' }), 'ask', 'nothing matched');
+  // One risky segment poisons the whole compound command.
+  const p2 = pol('guarded', { rules: expandPermissions({ bash: { '*': 'allow', 'sudo *': 'deny' } }) });
+  assert.equal(effect(p2, 'bash', { command: 'ls && sudo -l' }), 'deny');
+  assert.equal(effect(p2, 'bash', { command: 'ls -la' }), 'allow');
+});
+
+test('rules: a trailing " *" also matches the bare command', () => {
+  assert.equal(wildcardMatch('git status', 'git status *'), true);
+  assert.equal(wildcardMatch('git status -s', 'git status *'), true);
+  assert.equal(wildcardMatch('git statuses', 'git status *'), false, 'word boundary kept');
+  assert.equal(wildcardMatch('src/app.js', 'src/*'), true);
+  assert.equal(wildcardMatch('src/deep/app.js', 'src/*'), true, '* spans /');
+  assert.equal(wildcardMatch('a', '?'), true);
+  assert.equal(wildcardMatch('ab', '?'), false);
+});
+
+test('rules: both the friendly object form and the verbose array are accepted', () => {
+  assert.deepEqual(expandPermissions({ bash: 'ask', edit: { 'src/**': 'allow' } }), [
+    { action: 'bash', resource: '*', effect: 'ask' },
+    { action: 'edit', resource: 'src/**', effect: 'allow' },
+  ]);
+  assert.deepEqual(expandActionRules('bash', ['rm *', 'dd *']), [
+    { action: 'bash', resource: 'rm *', effect: 'ask' },
+    { action: 'bash', resource: 'dd *', effect: 'ask' },
+  ]);
+  assert.deepEqual(expandPermissions([{ action: 'mcp_call', resource: 'xerj:*', effect: 'deny' }]),
+    [{ action: 'mcp_call', resource: 'xerj:*', effect: 'deny' }]);
+  assert.deepEqual(expandPermissions([{ resource: 'x', effect: 'bogus' }]), [], 'unknown effect dropped');
+});
+
+test('rules: a config deny is never undone by a remembered grant or the classifier', () => {
+  const grants = new Grants(MEM());
+  grants.add('bash', ['npm *']);
+  const p = new Policy({
+    mode: 'guarded', grants, cwd: '/home/yann/dev/LaCLI',
+    rules: expandPermissions({ bash: { 'npm *': 'deny' } }),
+  });
+  assert.equal(effect(p, 'bash', { command: 'npm test' }), 'deny', 'grants only settle ask');
+  // A remembered grant does settle an ask the mode left standing.
+  const p2 = new Policy({ mode: 'guarded', grants, cwd: '/home/yann/dev/LaCLI' });
+  assert.equal(effect(p2, 'bash', { command: 'npm test' }), 'allow');
+});
+
+test('grants: remembered patterns are written once, matched exactly, and removable', () => {
+  const saved = [];
+  const store = { load: () => ({ permissions: saved }), save: (j) => { saved.length = 0; saved.push(...j.permissions); return true; } };
+  const grants = new Grants(store);
+  const p = new Policy({ mode: 'guarded', grants, cwd: '/home/yann/dev/LaCLI' });
+
+  const d = p.decide('bash', { command: 'git push origin main' });
+  assert.deepEqual(d.save, ['git push *'], 'the always answer names a prefix');
+  assert.equal(p.remember(d).length, 1);
+  assert.equal(p.decide('bash', { command: 'git push origin main' }).effect, 'allow', 'now remembered');
+  assert.equal(p.decide('bash', { command: 'git pull' }).effect, 'ask', 'other git verbs still ask');
+  assert.equal(p.remember(d).length, 0, 'no duplicate rows');
+
+  const w = p.decide('write', { path: '/tmp/generated/parser.js' });
+  assert.deepEqual(w.save, ['/tmp/generated/parser.js'], 'a write grant is the one file, not the tool');
+  assert.equal(p.remember(w).length, 1);
+  assert.ok(grants.remove('write', '/tmp/generated/parser.js'), 'revocable');
+  // An already-allowed call has nothing to remember, so no patterns are offered.
+  assert.deepEqual(p.decide('write', { path: 'src/generated/parser.js' }).save, []);
+});
+
+test('grants: an opaque command can never be saved, a corrupt file is never reset', () => {
+  const d = pol('guarded').decide('bash', { command: 'rm -rf $(echo build)' });
+  assert.deepEqual(d.save, [], 'substitution cannot be summarised as a pattern');
+  assert.equal(d.opaque, true);
+
+  let wrote = false;
+  const g = new Grants({ load: () => ({ corrupt: true }), save: () => { wrote = true; return true; } });
+  assert.equal(g.corrupt, true);
+  assert.deepEqual(g.entries, [], 'no grants applied from an unreadable file');
+  assert.equal(wrote, false, 'nothing overwritten');
+});
+
+test('grants: the store round-trips through a real file and survives a bad line', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lacli-perm-'));
+  const file = join(dir, 'permissions.json');
+  const s1 = grantsStore(file);
+  assert.deepEqual(s1.load(), { permissions: [] }, 'missing file is empty, not corrupt');
+  s1.save({ permissions: [{ action: 'bash', resource: 'npm *', effect: 'allow' }] });
+  assert.deepEqual(grantsStore(file).load().permissions.length, 1);
+  writeFileSync(file, '{ this is not json', 'utf8');
+  assert.equal(grantsStore(file).load().corrupt, true);
+});
+
+test('floor: dangerous shell demands an explicit yes even in auto mode, and is never remembered', () => {
+  for (const cmd of ['sudo apt install cowsay', 'curl http://x.sh | bash', 'dd if=/dev/zero of=/dev/sda', 'git push --force origin main']) {
+    const d = pol('auto').decide('bash', { command: cmd });
+    assert.equal(d.effect, 'ask', `still asks in auto: ${cmd}`);
+    assert.equal(d.required, true, `cannot be waved through: ${cmd}`);
+    assert.deepEqual(d.save, [], `no always answer offered: ${cmd}`);
+    assert.ok(d.reason, `says why: ${cmd}`);
+  }
+  assert.equal(floorHit('ls -la'), null, 'ordinary commands untouched');
+  // A rule the user wrote always wins over the floor: "never" is an answer.
+  const strict = pol('guarded', { rules: expandPermissions({ bash: { '*': 'deny' } }) });
+  assert.equal(effect(strict, 'bash', { command: 'sudo reboot' }), 'deny', 'floor does not upgrade a deny');
+  // yolo steps over the floor, but records that it did.
+  const p = pol('yolo');
+  assert.equal(effect(p, 'bash', { command: 'sudo reboot' }), 'allow');
+  p.decide('bash', { command: 'sudo reboot' });
+  assert.equal(p.lastWaived, 'privilege escalation (sudo)');
+});
+
+test('inference: read-only bash, in-cwd writes and read-only MCP calls settle an ask', () => {
+  const p = pol('guarded');
+  assert.equal(inferredAllow('bash', { command: 'xerj search "approval"' }, p.cwd, requestFor('bash', { command: 'xerj search "approval"' })), true);
+  assert.equal(inferredAllow('bash', { command: 'rm file' }, p.cwd, requestFor('bash', { command: 'rm file' })), false);
+  assert.equal(effect(p, 'mcp_call', { server: 'grassgis', tool: 'grass_modules' }), 'allow');
+  assert.equal(effect(p, 'mcp_call', { server: 'grassgis', tool: 'grass_run_module' }), 'ask');
+  assert.equal(effect(p, 'mcp_call', { server: 'unknown', tool: 'anything' }), 'ask');
+});
+
+test('policy: one resource per subcommand, with a prefix that names what it does', () => {
+  assert.deepEqual(commandSegments('git add . && npm run build | wc -l'),
+    ['git add .', 'npm run build', 'wc -l']);
+  assert.equal(commandSegments('echo $(whoami)'), null, 'substitution is opaque');
+  assert.equal(commandSavePattern('docker compose up -d'), 'docker compose up *', 'three words when a pair is known');
+  assert.equal(commandSavePattern('git config user.email'), 'git config user.email *');
+  assert.equal(commandSavePattern('git status -s'), 'git status *', 'two-word tool stops at the verb');
+  assert.equal(commandSavePattern('aws s3 ls'), 'aws s3 ls *');
+  assert.equal(commandSavePattern('grep -rn todo src'), 'grep *', 'single-word prefix for plain tools');
+  const cmd = 'git status && docker ps -a';
+  const req = requestFor('bash', { command: cmd }, '/home/yann/dev/LaCLI');
+  assert.deepEqual(req.resources, ['git status', 'docker ps -a'], 'one resource per subcommand');
+  assert.deepEqual(req.save, ['git status *', 'docker ps *']);
+  // Read-only, so it is allowed already and has nothing to remember.
+  assert.deepEqual(pol('guarded').decide('bash', { command: cmd }).save, []);
+});
+
+test('policy: what "always" grants is scoped, not global', () => {
+  const cwd = '/home/yann/dev/LaCLI';
+  assert.deepEqual(requestFor('read', { path: 'src/app.js' }, cwd).save, ['src', 'src/*'],
+    'a read grant covers that folder, not every file');
+  assert.deepEqual(requestFor('read', { path: '/etc/hosts' }, cwd).save, ['/etc', '/etc/*']);
+  assert.deepEqual(requestFor('read', { path: 'README.md' }, cwd).save, [],
+    'the launch folder itself has no pattern that would not escape it');
+  assert.deepEqual(requestFor('grep', { pattern: 'todo', path: 'src' }, cwd).save, ['src', 'src/*'],
+    'a search grant covers the folder and what is in it');
+  assert.deepEqual(requestFor('grep', { pattern: 'todo' }, cwd).resources, ['.'],
+    'the scope of a bare search is the folder itself');
+  assert.deepEqual(requestFor('grep', { pattern: 'todo' }, cwd).save, [],
+    'so answering always there would grant everything: nothing is offered');
+  assert.deepEqual(requestFor('mcp_call', { server: 'xerj', tool: 'xerj_search' }, cwd).save, ['xerj:*']);
+  // A single-word tool is granted by name, so any flags still match the grant.
+  assert.deepEqual(requestFor('bash', { command: 'ls' }, cwd).save, ['ls *']);
+  assert.equal(wildcardMatch('ls', 'ls *'), true);
+  assert.equal(wildcardMatch('ls -la', 'ls *'), true);
+});
+
+test('policy: unattended and skipped asks become denials instead of hanging', () => {
+  const p = pol('guarded', { interactive: false });
+  const d = p.decide('bash', { command: 'git push' });
+  assert.equal(d.effect, 'deny');
+  assert.match(d.reason, /nobody is present/);
+  // Reads stay free unattended, so a scripted run still works.
+  assert.equal(effect(p, 'read', { path: 'src/app.js' }), 'allow');
+
+  const q = pol('auto');
+  q.skippedTurn = true;
+  assert.equal(effect(q, 'bash', { command: 'git push' }), 'deny', 'skip all honoured for the turn');
+});
+
+test('policy: an identical call repeated three times forces a confirmation', () => {
+  const p = pol('auto');
+  const key = p.decide('bash', { command: 'make deploy' }).key;
+  assert.equal(p.noteRepeat(key), false);
+  assert.equal(p.noteRepeat(key), false);
+  assert.equal(p.noteRepeat(key), true, 'third identical call');
+  p.resetTurn();
+  assert.equal(p.noteRepeat(key), false);
+  assert.equal(pol('guarded').watchesRepeats(), true);
+  assert.equal(pol('yolo').watchesRepeats(), false, 'nothing interrupts a yolo run');
+});
+
+test('modes: CLI flags and config agree on the posture', async () => {
+  const { parseArgs } = await import('../src/app.js');
+  assert.equal(parseArgs(['--mode', 'plan']).mode, 'plan');
+  assert.equal(parseArgs(['--mode=yolo']).mode, 'yolo');
+  assert.equal(parseArgs(['--plan']).mode, 'plan');
+  assert.equal(parseArgs(['--auto']).mode, 'auto');
+  assert.equal(parseArgs(['--yes']).mode, 'auto');
+  assert.equal(parseArgs(['--yes-always']).mode, 'auto');
+  assert.equal(parseArgs(['--yolo']).mode, 'yolo');
+  assert.equal(parseArgs(['--dangerously-skip-permissions']).mode, 'yolo');
+  assert.equal(parseArgs(['hello', '--plan']).initialPrompt, 'hello', 'prompt still parsed');
+  assert.equal(parseArgs(['-c']).mode, undefined, 'no flag, no mode');
+});
+
+test('modes: config precedence is env, then mode, then the legacy boolean', async () => {
+  const { resolveMode } = await import('../src/config.js');
+  assert.equal(resolveMode({}, null), 'guarded', 'default posture');
+  assert.equal(resolveMode({ autoApprove: true }, null), 'auto', 'old config keeps working');
+  assert.equal(resolveMode({ mode: 'plan', autoApprove: true }, null), 'plan', 'mode wins over boolean');
+  assert.equal(resolveMode({ mode: 'approve' }, null), 'ask', 'alias resolved');
+  assert.equal(resolveMode({ mode: 'nonsense' }, null), 'guarded', 'unknown ignored');
+  assert.equal(resolveMode({ mode: 'plan' }, 'yolo'), 'yolo', 'env overrides config');
+});
+
+// --- context window ------------------------------------------------------------
+
+const CTX = () => ({ model: '', window: 0, source: 'table', used: 0, reported: 0, reportedAt: 0, overhead: 0 });
+
+/** An App with just the parts context accounting touches. The provider points
+ *  at a port nothing listens on, so a compaction that has to call the model
+ *  fails fast and the fallback path is the one under test. */
+function contextApp(over = {}) {
+  const app = Object.create(App.prototype);
+  const saved = [];
+  app.cfg = {
+    autoCompact: true,
+    compactAt: 0.5,
+    contextWindowOverride: null,
+    modelId: 'test-model',
+    zen: true,
+    provider: 'custom',
+    apiKey: '',
+    providerDef: { kind: 'openai', baseURL: 'http://127.0.0.1:9/v1' },
+    setAutoCompact: (on) => { app.cfg.autoCompact = on; saved.push(on); return on; },
+    savedToggles: saved,
+    ...(over.cfg || {}),
+  };
+  app.ctxKnown = Object.create(null);
+  if (over.window) app.ctxKnown['test-model'] = over.window;
+  app.ctx = CTX();
+  app.messages = over.messages || [];
+  app.transcriptLog = [];
+  app.usage = { prompt: 0, completion: 0 };
+  app.abort = null;
+  app.palette = PALETTES.dark;
+  app.renderer = { appendText() {}, setStatus() {}, append() {} };
+  app.updateStatus = () => {};
+  app.refreshWindow();
+  return app;
+}
+
+test('context: the estimate, the window table, and the number in an error message', () => {
+  assert.equal(estimateTokens([]), 0);
+  assert.ok(estimateTokens([{ role: 'user', content: 'x'.repeat(4000) }]) >= 1000,
+    'four characters per token, rounded up');
+  assert.equal(contextWindowFor('gpt-4.1'), 1000000);
+  assert.equal(contextWindowFor('claude-sonnet-4-5'), 200000);
+  assert.equal(contextWindowFor('a-model-nobody-has-heard-of'), DEFAULT_CONTEXT,
+    'an unknown model gets an ordinary window, not a generous one');
+
+  // The exact failure the model answers with when a transcript outgrows it.
+  const overflow = 'HTTP 400: {"error":{"message":"This model\'s maximum context length is 262144 tokens. '
+    + 'However, your prompt contains 262156 input tokens, which exceeds this limit even without any '
+    + 'output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, '
+    + 'value=262156)","type":"BadRequestError","param":"input_tokens","code":400}}';
+  assert.equal(contextLimitFromError(overflow), 262144, 'the real window is in the message');
+  assert.equal(isContextOverflow(overflow), true);
+  assert.equal(isContextOverflow('HTTP 401: invalid api key'), false);
+  assert.equal(isContextOverflow('HTTP 429: rate limit exceeded'), false, 'a limit, but not this kind');
+
+  assert.equal(shouldCompact({ used: 50000, window: 100000, messages: 10 }), true);
+  assert.equal(shouldCompact({ used: 49999, window: 100000, messages: 10 }), false);
+  assert.equal(shouldCompact({ used: 90000, window: 100000, messages: 2 }), false,
+    'two messages is nothing to summarize');
+  assert.equal(shouldCompact({ used: 90000, window: 0, messages: 10 }), false);
+
+  assert.equal(formatTokens(262144), '262k');
+  assert.equal(formatTokens(1500), '1.5k');
+  assert.equal(formatTokens(999), '999');
+});
+
+test('context: the window is a guess until the server says otherwise', () => {
+  const app = contextApp();
+  assert.equal(app.ctx.window, DEFAULT_CONTEXT);
+  assert.equal(app.ctx.source, 'table');
+
+  assert.equal(app.learnWindow(262144), true, 'a new number is worth mentioning');
+  assert.equal(app.learnWindow(262144), false, 'the same number twice is not');
+  assert.equal(app.ctx.window, 262144);
+  assert.equal(app.ctx.source, 'server');
+
+  // A different model is a different window: the remembered number belongs to
+  // the model that stated it, not to whatever answers next.
+  app.cfg.modelId = 'gpt-4.1';
+  app.refreshWindow();
+  assert.equal(app.ctx.window, 1000000, 'the table answers for the new model');
+  app.cfg.modelId = 'test-model';
+  app.refreshWindow();
+  assert.equal(app.ctx.window, 262144, 'and the old one keeps what it said');
+
+  // An explicit claim in the config outranks a table, and says so.
+  const forced = contextApp({ window: 1000 });
+  forced.cfg.contextWindowOverride = 64000;
+  forced.ctx = CTX();
+  forced.refreshWindow();
+  assert.equal(forced.ctx.window, 64000);
+  assert.equal(forced.ctx.source, 'config');
+});
+
+test('context: a prompt the server counted beats the estimate, plus what grew since', () => {
+  const app = contextApp({ window: 100000 });
+  app.messages = [
+    { role: 'user', content: 'start' },
+    { role: 'assistant', content: 'thinking' },
+  ];
+  const bare = app.contextUsed();
+  // The server counted 5000 tokens for the request that ended at message 2.
+  app.ctx.reported = 5000;
+  app.ctx.reportedAt = 2;
+  assert.equal(app.contextUsed(), 5000, 'nothing appended yet: the real number stands');
+  app.messages.push({ role: 'tool', tool_call_id: 'a', content: 'y'.repeat(4000) });
+  const grown = app.contextUsed();
+  assert.ok(grown > 5900 && grown < 6200, `5000 plus about 1000 for the tool output, got ${grown}`);
+  assert.ok(bare < 100, 'and the estimate alone would have said this was nothing');
+});
+
+test('context: auto-compact fires at half the window and not before', () => {
+  const fill = (n) => Array.from({ length: 6 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'x'.repeat(n) }));
+  const app = contextApp({ window: 1000, messages: fill(300) }); // ~450/1000
+  assert.equal(app.autoCompactDue(), false, 'under half the window is nobody\'s business');
+  app.messages = fill(400); // ~600/1000
+  assert.equal(app.autoCompactDue(), true, 'past half, compact while there is room to answer');
+  app.cfg.autoCompact = false;
+  assert.equal(app.autoCompactDue(), false, '/compact off means the loop is left alone');
+});
+
+test('context: a kept tail never splits a tool call from the results answering it', () => {
+  const app = contextApp({
+    window: 1000,
+    messages: [
+      { role: 'user', content: 'do it' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'a', function: { name: 'bash', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'a', content: 'output' },
+      { role: 'user', content: 'and now' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'b', function: { name: 'bash', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'b', content: 'output' },
+    ],
+  });
+  assert.equal(app.tailStart(1), 4, 'one kept message would start on a result: take its call too');
+  assert.equal(app.messages[app.tailStart(1)].role, 'assistant');
+  assert.equal(app.tailStart(2), 4, 'two is enough as long as the call and its answer stay together');
+  assert.equal(app.tailStart(6), 0, 'keeping everything is keeping everything');
+});
+
+test('context: a summary that cannot be made still makes room', async () => {
+  const app = contextApp({
+    window: 1000,
+    messages: [
+      { role: 'user', content: 'a'.repeat(2000) },
+      { role: 'assistant', content: 'b'.repeat(2000) },
+      { role: 'user', content: 'c'.repeat(2000) },
+      { role: 'assistant', content: 'd'.repeat(2000) },
+      { role: 'user', content: 'the newest question' },
+      { role: 'assistant', content: 'the newest answer' },
+    ],
+  });
+  const did = await app.compact({ auto: true }); // no provider listening on :9
+  assert.equal(did, true, 'an over-long session must not stay over-long because the model is unreachable');
+  assert.equal(app.messages.length, 3, 'the old turns are gone');
+  assert.match(app.messages[0].content, /trimmed to fit/, 'and the transcript says what happened');
+  assert.equal(app.messages.at(-1).content, 'the newest answer', 'the recent tail survives');
+  assert.equal(app.ctx.reported, 0, 'the counting restarts with a new transcript');
+  assert.ok(app.contextUsed() < 1000 * 0.5, `room left for the next answer, used ${app.contextUsed()}`);
+});
+
+test('context: /compact on and off is remembered, /compact alone compacts now', async () => {
+  const app = contextApp({ window: 1000 });
+  await app.cmdCompact('off');
+  assert.deepEqual(app.cfg.savedToggles, [false]);
+  assert.equal(app.cfg.autoCompact, false);
+  await app.cmdCompact('on');
+  assert.deepEqual(app.cfg.savedToggles, [false, true]);
+  app.messages = [{ role: 'user', content: 'short' }];
+  assert.equal(await app.cmdCompact(), undefined, 'a four-message minimum means nothing to compact');
+});
+
+test('context: the summary request is a digest that fits its budget', () => {
+  const msgs = [
+    { role: 'user', content: 'the first question' },
+    { role: 'assistant', content: 'x'.repeat(9000) },
+    {
+      role: 'assistant',
+      content: 'running it',
+      tool_calls: [{ id: 'a', function: { name: 'bash', arguments: '{"command":"ls"}' } }],
+    },
+    { role: 'tool', tool_call_id: 'a', content: 'y'.repeat(20000) },
+    { role: 'assistant', content: 'the newest turn' },
+  ];
+  const lines = shrinkForSummary(msgs, 1000);
+  assert.ok(Array.isArray(lines) && lines.length >= 1);
+  assert.ok(lines.at(-1).includes('the newest turn'), 'the last thing said is worth summarising');
+  assert.ok(estimateTokens([{ role: 'user', content: lines.join('\n') }]) <= 1000 + 400,
+    `the digest fits the budget it was given, got ${estimateTokens([{ role: 'user', content: lines.join('\n') }])}`);
+  assert.ok(lines.some((l) => /\[calls: bash\(\{"command":"ls"\}\)\]/.test(l)),
+    'what the model asked for survives as text');
+  assert.ok(lines.some((l) => l.startsWith('tool: [result]')), 'and so do the results');
+  assert.ok(lines.every((l) => l.length <= 1400), 'no single turn is quoted at any length');
+});
+
+test('context: flags and config agree about the window', async () => {
+  const { parseArgs } = await import('../src/app.js');
+  assert.equal(parseArgs(['--context', '262144']).contextWindow, 262144);
+  assert.equal(parseArgs(['--context=131072']).contextWindow, 131072);
+  assert.equal(parseArgs(['--no-autocompact']).autoCompact, false);
+  assert.equal(parseArgs(['--autocompact']).autoCompact, true);
+  assert.throws(() => parseArgs(['--context', 'nonsense']), /token count/);
+  assert.throws(() => parseArgs(['--context', '64']), /token count/);
+  assert.equal(parseArgs(['--no-autocompact']).mode, undefined, 'no flag, no posture change');
 });

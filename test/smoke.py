@@ -62,12 +62,20 @@ else:
     drain(0.5)
     send("\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f")  # clear (backspaces)
     drain(0.4)
+    send("journ")           # bash completion: greenlisted tool popup
+    drain(0.5)
+    send("\x7f\x7f\x7f\x7f\x7f")  # clear it again
+    drain(0.3)
     send("/cwd\r")
     drain(0.6)
     send("/theme light\r")
     drain(0.6)
     send("/help\r")
     drain(1.2)
+    send("/details\r")
+    drain(0.5)
+    send("/details off\r")
+    drain(0.5)
     # scroll up to reveal top of help in the bottom-pinned viewport
     send("\x1b[5~\x1b[5~\x1b[5~")
     drain(0.6)
@@ -96,6 +104,8 @@ else:
         "cwd shown": ROOT in plain,
         "theme switch": "light" in plain,
         "help commands": "/copy" in plain and "copy last answer" in plain,
+        "bash completion": "journalctl" in plain and "query the systemd journal" in plain,
+        "details command": "/details" in plain and "details expanded" in plain and "details rolled up" in plain,
         "truecolor fg": "38;2;" in text,
         "prompt char": "❯" in plain,
         "no banner": "version" not in plain.lower(),
