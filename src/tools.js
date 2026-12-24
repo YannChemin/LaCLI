@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync } from 'node:fs';
-import { join, resolve, relative, dirname } from 'node:path';
+import { join, resolve, relative, dirname, sep } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -278,6 +278,18 @@ export function globToRegExp(pattern) {
     .replace(/\u0000/g, '(?:[^/]+/)*')
     .replace(/\u0001/g, '.*');
   return new RegExp(`^${src}$`);
+}
+
+/** True when `path` is `dir` itself or lives under it. Both sides are resolved
+ *  the same way `edit`/`write` resolve their target (tools.js exec), so the
+ *  answer is about the real file rather than the string the model typed — a
+ *  `..` that climbs out, or an absolute path that never lived inside, is seen
+ *  for what it is. */
+export function pathIsInsideDir(dir, path, cwd = process.cwd()) {
+  const base = resolve(cwd, String(dir || '.'));
+  const target = resolve(cwd, String(path || ''));
+  const rel = relative(base, target);
+  return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..');
 }
 
 export const TOOL_DEFS = Object.values(tools).map((t) => ({
