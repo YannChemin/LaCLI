@@ -1177,9 +1177,9 @@ export class App {
     const p = this.palette;
     const used = this.contextUsed();
     const pct = this.ctx.window ? Math.round((used / this.ctx.window) * 100) : 0;
-    const from = { config: 'config.json', server: 'reported by the server', table: 'model table' };
+    const from = { config: 'from config.json', server: 'reported by the server', table: 'from the model table' };
     const lines = [paint('fg', `context: ${formatTokens(used)} / ${formatTokens(this.ctx.window)} tokens (${pct}%)`, p, { bold: true })];
-    lines.push(paint('dim', `  window from ${from[this.ctx.source] || this.ctx.source} · ${this.messages.length} messages`, p));
+    lines.push(paint('dim', `  window ${formatTokens(this.ctx.window)} ${from[this.ctx.source] || this.ctx.source} · ${this.messages.length} messages`, p));
     lines.push(paint('dim', `  compacts at ${Math.round(this.cfg.compactAt * 100)}% · auto-compact ${this.cfg.autoCompact ? 'on' : 'off'} (/compact on|off)`, p));
     if (this.ctx.reported) {
       lines.push(paint('dim', `  last prompt the server counted: ${formatTokens(this.ctx.reported)} tokens`, p));

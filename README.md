@@ -56,6 +56,12 @@ That's the whole interface.
   type a command prefix and press `tab` to insert it (read `git` subcommands
   complete too). Mutating forms (`rm`, `git push`, `docker rm`, `sed -i`, …)
   still prompt.
+- **Auto-compact** — LaCLI keeps a running idea of how full the model's context
+  window is (from what the server reports, the model table, or your config) and,
+  once the conversation passes half of it, summarizes the old turns into one
+  digest *before* sending the next request, so a long session dies on a wall of
+  your own transcript instead of on `HTTP 400`. `/context` shows the numbers,
+  `/compact on|off` and `autoCompact` in config set the habit.
 - **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
   endpoint; switch at any time with `/provider`.
 - **Zero dependencies** — plain Node.js ≥ 18, raw-mode terminal, ANSI
@@ -98,6 +104,7 @@ lacli "explain this repo"  # start with an initial prompt
 lacli --no-resume          # ignore config.autoResume
 lacli --mode plan          # read and inspect, change nothing
 lacli --auto               # act freely, but mutating shell still asks
+lacli --context 262144     # the window your server really has, where the table guesses
 LACLI_THEME=light lacli    # force a theme for this run
 ```
 
@@ -118,7 +125,8 @@ startup.
 | `/clear` | clear the transcript |
 | `/zen` | toggle zen mode (hide the status line) |
 | `/theme auto\|dark\|light` | force the color theme |
-| `/compact` | summarize and shrink conversation history |
+| `/context` | how full the model's window is and where the limit came from |
+| `/compact [on\|off\|status]` | summarize and shrink conversation history now, or set the habit |
 | `/save` | save transcript to a file |
 | `/mode [plan\|ask\|guarded\|auto\|yolo]` | show or set the approval mode |
 | `/permissions [clear]` | show the rules and remembered grants, or drop them |
@@ -258,6 +266,47 @@ overrides even `auto`, and the "do not retry" decline text are
 [goose](https://github.com/aaif-goose/goose)'s. The yes-default prompt, the one
 command class no blanket mode may cover, and `(a)ll` / `(s)kip all` grouping are
 [aider](https://github.com/Aider-AI/aider)'s.
+
+## Context window & auto-compact
+
+A session that runs long enough eventually stops fitting. LaCLI keeps a running
+estimate of how much of the model's window the next request would carry, and when
+it passes **half** the window it summarizes the old turns into one digest *before*
+sending — so a long session degrades into a summary plus recent work instead of an
+`HTTP 400: This model's maximum context length is 262144 tokens`.
+
+**How full it thinks it is**, best source first:
+
+1. what the server reported for the last prompt of this shape (`usage
+   prompt_tokens`), plus a characters÷4 estimate of everything appended since;
+2. a plain characters÷4 estimate of the transcript when the server says nothing
+   (Ollama and most local servers do);
+3. the window itself, taken in this order: `"contextWindow"` in the config or
+   `$LACLI_CONTEXT_WINDOW` or `--context`, then a number a server stated in an
+   error it just returned (learned per model for the session), then the built-in
+   table for the model id, then 32768 as the "an ordinary chat window" last
+   resort.
+
+Learning from the refusal is what makes an unknown local model work: the first
+oversized request fails, LaCLI reads `262144` out of the message, compacts
+against that, and sends the same turn again — one retry, then a real error.
+
+| knob | default | how to change it |
+|---|---|---|
+| `autoCompact` | `true` | `"autoCompact": false` in config, `/compact off`, `--no-autocompact` |
+| `compactAt` | `0.5` | `"compactAt": 0.75` in config (fraction of the window) |
+| `contextWindow` | per model | `"contextWindow": 262144`, `$LACLI_CONTEXT_WINDOW`, `--context 262144` |
+
+`/context` prints the whole story — used, window, percentage, where the window
+came from, and the last prompt the server actually counted. `/compact` does it on
+demand (`/compact now` forces it at any size), `/clear` resets the counters, and
+the status line grows a `· 61% ctx` once the fill is worth watching.
+
+What survives a compaction: the system prompt, a summary written by the model
+itself, and the last few messages of real work. Tool calls and their output
+fold into the summary as text (`[calls: bash("git push")] → [result] …`), so the
+model still knows what it did. If a summarising model refuses to summarize, the
+turns are still trimmed rather than resent to a window that already said no.
 
 ## Providers & keys
 
