@@ -567,6 +567,7 @@ function safeSegment(tokens) {
   // Debian sysv wrappers: only status-style queries, never start/restart.
   // service NAME ACTION: the action is the second bare word.
   if (cmd === 'service') {
+    if (args.includes('--status-all')) return true;
     const v = args.filter((a) => !a.startsWith('-'));
     return ['status', 'reload', 'log-files', 'force-reload'].includes(v[1]);
   }
