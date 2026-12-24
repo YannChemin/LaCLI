@@ -1062,8 +1062,16 @@ test('modes: plan hides the mutating tools from the model entirely', () => {
     TOOL_DEFS.map((t) => t.name), 'yolo hides nothing');
 });
 
-test('modes: aliases used by the other agents resolve to LaCLI names', () => {
-  assert.equal(modeNamed('approve').name, 'ask');
+test('rules: a denial over everything leaves the model with nothing to call', () => {
+  const p = pol('guarded', { rules: expandPermissions({ '*': 'deny' }) });
+  assert.deepEqual(p.visibleTools(TOOL_DEFS), [], 'a blanket deny is a blanket deny');
+  const bashOff = pol('guarded', { rules: expandPermissions({ bash: 'deny' }) });
+  const names = bashOff.visibleTools(TOOL_DEFS).map((t) => t.name);
+  assert.ok(!names.includes('bash'), 'denying bash by name removes it');
+  assert.ok(names.includes('read'), 'the others are untouched');
+});
+
+test('modes: aliases used by the other agents resolve to LaCLI names', () => {  assert.equal(modeNamed('approve').name, 'ask');
   assert.equal(modeNamed('smart_approve').name, 'guarded');
   assert.equal(modeNamed('never_ask').name, 'auto');
   assert.equal(modeNamed('read-only').name, 'plan');
