@@ -146,9 +146,34 @@ feeds `t._dispatch` directly — no pty needed).
 ## Config & providers
 
 - User config: `~/.config/lacli/config.json` (JSON: `provider`, `model`,
-  `theme`, `zen`, `autoApprove`, `autoResume`, `details`, `providers`). Env
-  overrides: `LACLI_*` (see `config.js`); `LACLI_DETAILS=1` starts with tool
-  output expanded.
+  `theme`, `zen`, `mode`, `permissions`, `autoApprove` (legacy → `auto`),
+  `autoResume`, `details`, `autoCompact`, `compactAt`, `contextWindow`,
+  `providers`). Env overrides: `LACLI_*` (see `config.js`); `LACLI_DETAILS=1`
+  starts with tool output expanded, `LACLI_MODE` picks an approval mode and
+  `LACLI_CONTEXT_WINDOW` forces a window size. Remembered approvals live in
+  the sibling `permissions.json` (`theme.js` exports `PERMISSIONS_PATH`),
+  written atomically by `Grants`/`grantsStore` in `src/policy.js` and never
+  reset when the file cannot be parsed.
+- Approval decision order (`App.confirmTool` → `Policy.decide` in
+  `src/policy.js`): the risk floor first (a hit is `required`, only `plan`
+  turns it into a denial, only `yolo` waives it and records it in
+  `policy.lastWaived`), then rules authored in config, then grants the human
+  answered `a` to, then the inferred read-only classifier
+  (`isReadOnlyBash` in `src/approval.js`, which still decides the `guarded`
+  default), then the mode's own default. No rule matches ⇒ `ask` (goose's
+  fail-closed). `cmdApprove` and `cmdMode` both go through `setMode` so the
+  status line and config never disagree. A rule denying a whole tool makes
+  `visibleTools()` hide it from the request.
+- Context window (`src/context.js` + `App.refreshWindow/learnWindow/
+  contextUsed/autoCompactDue/compact/tailStart`): `turn()` compacts *before*
+  sending when `contextUsed() >= window * cfg.compactAt`, records the
+  server's `prompt_tokens` as the next baseline (plus an estimate of what was
+  appended since), and on a `400` naming the real limit learns the window,
+  compacts and retries the turn once. `tailStart` never keeps the whole
+  transcript: `keep = Math.min(6, messages.length - 1)` and the shrink loop
+  also runs while the tail would start at 0, or the tail is over 25% of the
+  window. A summariser that will not summarize still trims (auto path).
+  `/compact on|off|status`, `/context`, `--autocompact/--no-autocompact`.
 - Approval policy (`App.confirmTool` + `src/approval.js`): `read`/`glob`/`grep`,
   all clearly read-only `bash` (git reads, file/system/data queries, safe
   inline scripts), and `write`/`edit` inside launch cwd are auto-approved;
@@ -210,15 +235,17 @@ feeds `t._dispatch` directly — no pty needed).
   default (`appendTool`), with `/details` / `ctrl+t` to expand.
 - Busy indicator: `setBusy(true, 'thinking')` for the agent loop;
   `confirmTool()` switches it to `setBusy(true, 'asking')` while waiting on
-  the y/N approval listener and restores `'thinking'` on the answer.
+  the `y/a/n/s` approval listener and restores `'thinking'` on the answer.
 - Key routing: `App.onKey` first bails out while `awaitingApproval` (the
   approval listener owns every byte, `refreshPrompt()` shows a read-only
   "waiting for approval" prompt, and the editor draft is restored on the
   answer). While `running`, all editing keys go to `LineEditor` as usual;
   only `enter` diverts (pushes the line to `queuedInputs`, drained by
   `agentLoop()`'s `finally` after the run) and `escape`/`ctrl-c` abort.
-- `/compact` replaces old history with a model-generated summary keeping
-  the last 6 messages.
+- `/compact` replaces old history with a model-generated summary, keeping the
+  last few messages (never all of them, never more than a quarter of the
+  window); with `autoCompact` on it runs by itself at `compactAt` of the
+  window, before the request that would overflow (see above).
 - Sessions auto-save after every turn to
   `~/.local/share/lacli/sessions/<uuid>.json`. `src/resume.js` implements
   cross-agent discovery for LaCLI JSON sessions, OpenCode SQLite
