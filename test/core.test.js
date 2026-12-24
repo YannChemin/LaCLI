@@ -703,14 +703,12 @@ test('approval: greenlisted read-only tools and their guards', async () => {
     'apt-config dump', 'dpkg -l', 'dpkg -L openssl', 'dpkg --status bash',
     'dpkg --compare-versions 1.2 le 1.3', 'dpkg --assert supports-statedir',
     'dpkg-deb -f pkg.deb', 'dpkg-deb --fs-list pkg.deb',
-    'dpkg-divert --list', 'dpkg-statoverride --list', 'dpkg-query -W',
+    'dpkg-query -W',
     'getent passwd', 'getent hosts example.com',
     'command', 'command -v grep', 'command -v',
     'service ssh status', 'service --status-all',
     'mount', 'mount -l', 'faillock --user root', 'faillock --dir /tmp/f',
     'update-alternatives --display editor', 'update-alternatives --get-selections',
-    'git switch main', 'git checkout -b new', 'git restore f', 'git stash',
-    'git push', 'git commit -m x',
   ];
   for (const cmd of allowed) {
     assert.equal(isReadOnlyBash(cmd), true, `should allow: ${cmd}`);

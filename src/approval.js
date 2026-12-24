@@ -536,8 +536,18 @@ function safeSegment(tokens) {
     // --control-list/--control-show metadata. Install/remove/configure/build
     // and anything naming a .deb are denied.
     if (args.some((a) => /\.deb$/.test(a))) return false;
+    // operands of --compare-versions must be versions/operators, never flags
+    const cv = args.indexOf('--compare-versions');
+    if (cv >= 0) {
+      const rest = args.slice(cv + 1);
+      if (!rest.length || rest.length % 3 !== 0) return false;
+      const ops = new Set(['eq', 'ne', 'lt', 'le', 'gt', 'ge']);
+      if (!rest.every((a, i) => (i % 3 === 1 ? ops.has(a) : !a.startsWith('-')))) return false;
+    }
     const hasWrite = args.some((a) => /^(-i|-r|-P|-c|-x|-e|-X|-b|-G|--install|--remove|--purge|--configure|--unpack|--extract|--instdir|--root|--build|--admindir)/.test(a));
     if (hasWrite) return false;
+    // dpkg --assert supports-statedir / --compare-versions A le B: exit status only
+    if (args.some((a) => /^--(assert|compare-versions|licence|license)$/.test(a))) return true;
     return args.some((a) => /^(-l|-W|-L|-S|-s|-p|--list|--listfiles|--status|--search|--field|--print-avail)$/.test(a));
   }
   if (cmd === 'dpkg-query') {
@@ -560,7 +570,9 @@ function safeSegment(tokens) {
     const v = args.filter((a) => !a.startsWith('-'));
     return ['status', 'reload', 'log-files', 'force-reload'].includes(v[1]);
   }
-  if (cmd === 'faillock') return args.includes('--user') && !args.some((a) => /^--(reset|clear)/.test(a));
+  // faillock only reports; --user/--dir select the records. --reset/--clear do not.
+  if (cmd === 'faillock') return (args.includes('--user') || args.includes('--dir'))
+    && !args.some((a) => /^--(reset|clear)/.test(a));
   if (cmd === 'mount') return args.length === 0 || args.every((a) => /^-l|^--list$/.test(a));
   if (cmd === 'update-alternatives') {
     const ok = ['--display', '--list', '--query', '--get-selections'];
