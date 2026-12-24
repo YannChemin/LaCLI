@@ -405,6 +405,7 @@ src/llm.js        streaming chat (OpenAI-compatible + Anthropic)
 src/tools.js      agent tools (read/write/edit/bash/glob/grep)
 src/approval.js   read-only command classifier (what counts as harmless bash)
 src/policy.js     approval modes, rules, grants, risk floor
+src/context.js    context accounting (token estimate, window table, overflow errors)
 src/terminal.js   raw-mode terminal, key decoding, line editor
 src/renderer.js   append-only transcript, markdown rendering
 src/clipboard.js  system clipboard (wl-copy/xclip/xsel, OSC 52 fallback)

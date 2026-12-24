@@ -32,6 +32,8 @@ src/terminal.js       Terminal (raw-mode tty wrapper, escape-sequence decoder,
                       word-wise completion)
 src/renderer.js       full-screen redraw engine: transcript, wrapped prompt,
                       completion popup, streaming text, status line
+src/context.js        context accounting: token estimate, per-model window table,
+                      overflow-error parsing, compact threshold
 src/theme.js          palettes (dark/light), truecolor SGR helpers
                       (paint/fg/bg), GNOME theme detection + live watch via
                       `gsettings monitor`
