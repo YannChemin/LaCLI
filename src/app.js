@@ -16,7 +16,7 @@ import {
 import { Config, CONFIG_PATH, PERMISSIONS_PATH, anthropicKeySource } from './config.js';
 import { chatStream, LLMError } from './llm.js';
 import { TOOL_DEFS, runTool, setMcpManager } from './tools.js';
-import { buildCommands, slashCompleter, bashCompleter } from './commands.js';
+import { buildCommands, slashCompleter, bashCompleter, exToSlash, exWrites } from './commands.js';
 import { copyToClipboard } from './clipboard.js';
 import { McpManager } from './mcp.js';
 import { discoverSessions } from './resume.js';
@@ -103,6 +103,7 @@ export class App {
       onComplete: (value, cursor) => this.complete(value, cursor),
     });
     this.commands = buildCommands(this);
+    this.commandNames = new Set(this.commands.map((c) => c.name));
     this.slashComplete = slashCompleter(this.commands);
     this.bashComplete = bashCompleter();
     this.messages = [];
@@ -461,6 +462,21 @@ export class App {
     const trimmed = text.trim();
     if (!trimmed) { this.refreshPrompt(); return; }
 
+    // Vim muscle memory: ":q" is the same keystroke as "/quit" here. Colon
+    // commands are rewritten to slash commands before dispatch, so the registry
+    // (aliases, confirmations, help) stays the single source of truth. A colon
+    // line that is not a command (":echo 1:2", ":hello") is ordinary input and
+    // reaches the model untouched.
+    const asSlash = trimmed.startsWith(':') ? exToSlash(trimmed, this.commandNames) : null;
+    if (asSlash) {
+      // ":wq"/":x" promise a write in vim, so export the transcript first. The
+      // session file runCommand saves is for /resume; this is the human-facing one.
+      if (exWrites(trimmed)) this.cmdSave();
+      await this.runCommand(asSlash);
+      this.refreshPrompt();
+      return;
+    }
+
     if (trimmed.startsWith('/')) {
       await this.runCommand(trimmed);
       this.refreshPrompt();
@@ -815,6 +831,7 @@ export class App {
       ['enter (while running)', 'queue the line for the next turn'],
       ['ctrl+u / ctrl+k', 'cut line'], ['ctrl+l', 'redraw'], ['esc', 'interrupt run'],
       ['ctrl+c (×2) / ctrl+d', 'quit (empty line)'], ['ctrl+z', 'suspend'],
+      [':q / :wq / :x / :h', 'vim-style ex commands (also :mode plan)'],
     ];
     for (const [k, d] of keys) {
       lines.push(`  ${paint('accent2', k.padEnd(22), p)} ${paint('dim', d, p)}`);

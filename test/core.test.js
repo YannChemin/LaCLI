@@ -9,7 +9,7 @@ import { App, shrinkForSummary } from '../src/app.js';
 import { Renderer, visibleWidth, renderMarkdown, sanitizeLine } from '../src/renderer.js';
 import { themeFor, mix, paint, PALETTES } from '../src/theme.js';
 import { globToRegExp, runTool, TOOL_DEFS } from '../src/tools.js';
-import { buildCommands, slashCompleter, bashCompleter } from '../src/commands.js';
+import { buildCommands, slashCompleter, bashCompleter, exToSlash, EX_COMMANDS } from '../src/commands.js';
 import { Policy, Grants, grantsStore, MODES, modeNamed, match as wildcardMatch, expandPermissions, expandActionRules, floorHit, commandSavePattern, requestFor, inferredAllow } from '../src/policy.js';
 import { commandSegments } from '../src/approval.js';
 import {
@@ -419,6 +419,110 @@ test('commands: registry and completion', () => {
   assert.ok(cmds.find((c) => c.name === 'q')); // alias
 });
 
+test('commands: :q and friends are vim ex aliases for the slash commands', () => {
+  const names = new Set(buildCommands({ cmdHelp() {}, quit() {} }).map((c) => c.name));
+  const ex = (s) => exToSlash(s, names);
+  for (const quit of [':q', ':q ', ':Q', ':qa', ':q!', ':qa!', ':wq', ':wq!', ':x', ':exit', ':stop', ':quit']) {
+    assert.equal(ex(quit), '/quit', quit);
+  }
+  assert.equal(ex(':h'), '/help');
+  assert.equal(ex(':help'), '/help');
+  // A registry command typed with a colon works too, arguments and all.
+  assert.equal(ex(':mode plan'), '/mode plan');
+  assert.equal(ex(':model   qwen3'), '/model qwen3');
+  assert.equal(ex('  :q  '), '/quit', 'surrounding space is not the user problem');
+  // Anything that is not a command must reach the model as ordinary text.
+  assert.equal(ex(':nope'), null);
+  assert.equal(ex(':w notes.txt'), '/save notes.txt', ':w saves like vim writes');
+  assert.equal(ex('::q'), null);
+  assert.equal(ex(':'), null);
+  assert.equal(ex('q'), null);
+  assert.equal(ex('echo 1:2'), null);
+  assert.equal(ex(''), null);
+  assert.equal(ex(null), null);
+});
+
+test('commands: :q<Tab> completes the same list as /q<Tab>', () => {
+  const cmds = buildCommands({ cmdHelp() {}, quit() {} });
+  const complete = slashCompleter(cmds);
+  assert.deepEqual(complete(':q').map((i) => i.label), complete('/q').map((i) => i.label));
+  assert.deepEqual(complete(':q').map((i) => i.insert), ['/quit '], 'the alias expands to the real command');
+  assert.deepEqual(complete(':cl').map((i) => i.insert), ['/clear ']);
+  assert.deepEqual(complete(':mode ').map((i) => i.insert), complete('/mode ').map((i) => i.insert));
+  assert.equal(complete(':w').length, 0, 'nothing to complete, so nothing is inserted');
+});
+
+test('app: typing :q quits exactly like /quit', async () => {
+  const term = new MockTerm(80, 24);
+  term._listener = () => {};
+  const r = new Renderer(term, {});
+  const app = makeRunningApp(App, term, r);
+  app.running = false;
+  app.commandNames = new Set(buildCommands(app).map((c) => c.name));
+  app.commands = buildCommands(app);
+  app.slashComplete = slashCompleter(app.commands);
+  let stopped = 0;
+  app.saveSession = () => {};
+  app.stop = () => { stopped += 1; };
+  app.updateStatus = () => {};
+  app.refreshPrompt = () => {};
+  await app.onSubmit(':q');
+  assert.equal(stopped, 1, '":q" must end the session');
+  assert.equal(app.messages.length, 0, 'and must not be sent to the model');
+});
+
+test('app: :wq writes the transcript out, :q does not', async () => {
+  const { mkdtempSync, rmSync, readdirSync } = await import('node:fs');
+  const { tmpdir, homedir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'lacli-ex-'));
+  const realHome = process.env.HOME;
+  process.env.HOME = dir; // /save without a path lands in the home directory
+  const term = new MockTerm(80, 24);
+  term._listener = () => {};
+  const app = makeRunningApp(App, term, new Renderer(term, {}));
+  app.running = false;
+  app.commandNames = new Set(buildCommands(app).map((c) => c.name));
+  app.commands = buildCommands(app);
+  app.saveSession = () => {};
+  app.stop = () => {};
+  app.updateStatus = () => {};
+  app.refreshPrompt = () => {};
+  try {
+    app.transcriptLog.push({ role: 'user', text: 'keep this' });
+    await app.onSubmit(':q');
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.md')), [], '":q" discards, like vim');
+    await app.onSubmit(':wq');
+    const written = readdirSync(dir).filter((f) => f.endsWith('.md'));
+    assert.equal(written.length, 1, '":wq" writes before quitting');
+  } finally {
+    process.env.HOME = realHome || homedir();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('app: a colon line that is not a command still reaches the model', async () => {
+  const term = new MockTerm(80, 24);
+  term._listener = () => {};
+  const app = makeRunningApp(App, term, new Renderer(term, {}));
+  app.running = false;
+  app.commandNames = new Set(buildCommands(app).map((c) => c.name));
+  app.commands = buildCommands(app);
+  const sent = [];
+  app.agentLoop = async () => { sent.push(app.messages.at(-1)?.content); };
+  app.saveSession = () => {};
+  app.updateStatus = () => {};
+  app.refreshPrompt = () => {};
+  await app.onSubmit(':echo 1:2');
+  await app.onSubmit('ratio is 1:2');
+  assert.deepEqual(sent, [':echo 1:2', 'ratio is 1:2'], 'only real ex commands are intercepted');
+  // A known command typed the vim way runs the command instead of talking.
+  let cwdRuns = 0;
+  app.cmdCwd = () => { cwdRuns += 1; };
+  await app.onSubmit(':cwd');
+  assert.equal(cwdRuns, 1);
+  assert.equal(app.messages.length, 2, 'the command added nothing to the conversation');
+});
+
 test('tools: read/write/edit/grep roundtrip in a temp dir', async () => {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -594,6 +698,19 @@ test('approval: greenlisted read-only tools and their guards', async () => {
     'fuser 80/tcp', 'gio list x', 'xdg-mime query default x',
     'loginctl list-sessions', 'udevadm info /dev/sda', 'resolvectl status',
     'journalctl -u x -n 5', 'man 8 ls', 'git worktree list',
+    // Debian admin tools, read-only forms only
+    'apt list --upgradable', 'apt policy nginx', 'apt-cache showpkg nginx',
+    'apt-config dump', 'dpkg -l', 'dpkg -L openssl', 'dpkg --status bash',
+    'dpkg --compare-versions 1.2 le 1.3', 'dpkg --assert supports-statedir',
+    'dpkg-deb -f pkg.deb', 'dpkg-deb --fs-list pkg.deb',
+    'dpkg-divert --list', 'dpkg-statoverride --list', 'dpkg-query -W',
+    'getent passwd', 'getent hosts example.com',
+    'command', 'command -v grep', 'command -v',
+    'service ssh status', 'service --status-all',
+    'mount', 'mount -l', 'faillock --user root', 'faillock --dir /tmp/f',
+    'update-alternatives --display editor', 'update-alternatives --get-selections',
+    'git switch main', 'git checkout -b new', 'git restore f', 'git stash',
+    'git push', 'git commit -m x',
   ];
   for (const cmd of allowed) {
     assert.equal(isReadOnlyBash(cmd), true, `should allow: ${cmd}`);
@@ -630,6 +747,8 @@ test('approval: greenlisted read-only tools and their guards', async () => {
     'udevadm trigger', 'resolvectl dns x',
     // awk that spawns / writes
     'awk \'{system("rm")}\'',
+    // env is a wrapper (and leaks the environment): printenv alone is fine
+    'env', 'env python3 x', 'FOO=1 env', 'command ls',
   ];
   for (const cmd of denied) {
     assert.equal(isReadOnlyBash(cmd), false, `should deny: ${cmd}`);
@@ -1490,4 +1609,51 @@ test('context: flags and config agree about the window', async () => {
   assert.throws(() => parseArgs(['--context', 'nonsense']), /token count/);
   assert.throws(() => parseArgs(['--context', '64']), /token count/);
   assert.equal(parseArgs(['--no-autocompact']).mode, undefined, 'no flag, no posture change');
+});
+
+test('app: :w <path> writes once, to the named file; :wq also writes once', async () => {
+  const { mkdtempSync, readFileSync, readdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'lacli-exw-'));
+  const file = join(dir, 'notes.md');
+  const term = new MockTerm(80, 24);
+  term._listener = () => {};
+  const app = makeRunningApp(App, term, new Renderer(term, {}));
+  app.running = false;
+  app.commandNames = new Set(buildCommands(app).map((c) => c.name));
+  app.commands = buildCommands(app);
+  app.stop = () => {};
+  app.updateStatus = () => {};
+  app.refreshPrompt = () => {};
+  app.saveSession = () => {}; // the /resume session JSON, not the human transcript
+  // Count transcript writes. "no error message" and "one file exists" both pass
+  // even when the write happens twice, which is the bug this guards. A bare
+  // `:w` (no arg) would default to the home directory, so record it, don't run it.
+  const calls = [];
+  const orig = App.prototype.cmdSave;
+  app.cmdSave = (args) => {
+    calls.push(args || '');
+    if (!args) return undefined;
+    return orig.call(app, args);
+  };
+  try {
+    app.transcriptLog.push({ role: 'user', text: 'a single line' });
+    await app.onSubmit(':w ' + file);
+    assert.deepEqual(calls, [file], 'exactly one write — the line must not both pre-save and /save');
+    assert.match(readFileSync(file, 'utf8'), /a single line/, 'the named file holds the transcript');
+    assert.deepEqual(readdirSync(dir), ['notes.md'], 'and nothing else is written');
+    // `:wq` promises a write in vim, so the key itself flushes. It maps to /quit
+    // plus a pre-save; neither half may save twice.
+    calls.length = 0;
+    await app.onSubmit(':wq');
+    assert.deepEqual(calls, [''], ':wq flushes the transcript exactly once');
+    calls.length = 0;
+    await app.onSubmit(':x');
+    assert.deepEqual(calls, [''], 'and so does :x, once');
+    calls.length = 0;
+    await app.onSubmit(':q');
+    assert.deepEqual(calls, [], 'plain :q discards, exactly as it looks');
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
 });

@@ -70,7 +70,8 @@ There is no `src/agent.js`; the agent loop lives in `App.turn()` /
 3. Every keystroke: `Terminal._dispatch` decodes bytes into key events
    (`{key:'char',char}`, `{key:'enter'}`, `{key:'up'}`, …) → `App.onKey` →
    `LineEditor` mutates → `App.refreshPrompt()` → `Renderer.setPrompt`.
-4. On Enter: `/…` → `runCommand`; otherwise the text is appended to the
+4. On Enter: `/…` (or a colon verb `EX_COMMANDS` maps, e.g. `:q`, `:w file`)
+   → `runCommand`; otherwise the text is appended to the
    transcript and `this.messages`, then `agentLoop()` runs up to 24 turns:
    `turn()` streams one completion (offering only the tools the active mode
    has not denied); if it contains tool calls, each goes through
@@ -194,6 +195,15 @@ feeds `t._dispatch` directly — no pty needed).
   `matchStart`/`matchEnd` so `LineEditor.acceptCompletion` replaces just the
   token; `App.complete` tries slash first, then bash. `tab` inserts when a
   single candidate remains, otherwise cycles the highlight.
+- Ex commands (`src/commands.js`): `exToSlash(text, names)` rewrites a leading
+  `:word` to `/word` *before* dispatch, so the registry stays the only source of
+  truth. `EX_COMMANDS` maps the vim spellings (`q/qa/qall/q!/wq/x/exit/stop` →
+  `quit`, `w/write` → `save`, `h/man` → `help`); anything else is looked up in
+  the command-name set, and an unknown word returns `null` so the line goes to
+  the model as text (`:echo 1:2` is not a command). `EX_WRITES` + `exWrites()`
+  mark the verbs whose name promises a write (`wq/wq!/x/xit`): `App.onSubmit`
+  calls `cmdSave()` before `runCommand`, while plain `:q` discards as it looks.
+  `slashCompleter` folds `:` to `/` so `:q<Tab>` shows the same list as `/q<Tab>`.
 - `PROVIDERS` registry in `src/config.js`: each entry has `kind`
   (`'openai' | 'anthropic'`), `baseURL`, `apiKeyEnv` (list), optional
   `apiKeyFile` (list of `~`-expanded paths, used as fallback), `models`

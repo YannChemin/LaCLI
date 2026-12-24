@@ -140,6 +140,11 @@ startup.
 | `/mcp` | list/use MCP tool servers |
 | `/quit` | exit |
 
+The vim verbs work too, with or without the space: `:q`, `:qa`, `:q!`, `:wq`,
+`:x`, `:exit`, `:stop`, `:quit` all exit, `:h` / `:man` show help, `:w file`
+saves the transcript, and `:wq` / `:x` save then exit. Any other colon command
+is one LaCLI does not know, so it goes to the model as a question.
+
 ### Keys
 
 | Key | Action |

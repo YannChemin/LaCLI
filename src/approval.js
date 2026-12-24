@@ -22,11 +22,17 @@ const BLOCKED_COMMANDS = new Set([
   'parted', 'gdisk', 'sgdisk', 'cgdisk', 'sfdisk', 'mkswap', 'swapon',
   'swapoff', 'resize2fs', 'ar',
   // wrappers / arbitrary program execution
-  'xargs', 'sudo', 'doas', 'su', 'eval', 'exec',
-  'source', 'sh', 'bash', 'zsh', 'dash', 'fish', 'env', 'nohup', 'setsid',
-  'timeout', 'command', 'builtin', 'time', 'nice', 'ionice', 'stdbuf',
+  'xargs', 'sudo', 'doas', 'su', 'eval', 'exec', 'env',
+  'source', 'sh', 'bash', 'zsh', 'dash', 'fish', 'nohup', 'setsid',
+  'builtin', 'time', 'nice', 'ionice', 'stdbuf',
   'flock', 'watch', 'parallel', 'entr', 'watchexec', 'script', 'screen',
-  'tmux', 'unshare', 'nsenter',
+  'tmux', 'unshare', 'nsenter', 'command',
+  // Debian packaging / admin tools that mutate or run programs (read forms of
+  // apt/dpkg themselves are guarded below)
+  'dpkg-divert', 'dpkg-statoverride', 'dpkg-reconfigure', 'dpkg-buildpackage',
+  'dpkg-builddep', 'dpkg-source', 'dpkg-gencontrol', 'dpkg-distaddfile',
+  'debconf', 'debconf-communicate', 'debconf-set-selections',
+  'debconf-apt-progress', 'ldconfig', 'update-alternatives',
   // package managers / builders (read subcommands guarded below)
   'apt', 'apt-get', 'aptitude', 'dpkg', 'rpm', 'pacman', 'snap', 'flatpak',
   'brew', 'pip', 'pip3', 'uv', 'npm', 'npx', 'yarn', 'pnpm', 'bun', 'cargo',
@@ -234,6 +240,23 @@ export const READONLY_COMMANDS = [
   ['networkctl', 'network link status'],
   ['nstat', 'network statistics counters'],
   ['curl', 'transfer URL (GET only)'],
+  // debian package & system admin (read forms, guarded below)
+  ['apt', 'package manager (list/search/show/policy/depends)'],
+  ['apt-cache', 'package cache (show/search/policy/deps)'],
+  ['apt-config', 'read apt config values (dump)'],
+  ['apt-mark', 'package marks (show/manual/auto)'],
+  ['dpkg', 'installed packages (-l / -L / -s / -S)'],
+  ['dpkg-query', 'query the package database'],
+  ['dpkg-deb', 'inspect .deb packages (-f / -c / -I)'],
+  ['dpkg-checkbuilddeps', 'report missing build deps'],
+  ['debconf-show', 'show debconf answers for a package'],
+  ['apt-extracttemplates', 'list templates in a .deb'],
+  ['getent', 'query name service databases'],
+  ['command', 'locate a command (-v / -V)'],
+  ['service', 'init script status'],
+  ['faillock', 'show account lockout records'],
+  ['update-alternatives', 'alternative symlinks (--display / --list)'],
+  ['mount', 'list mounts (no arguments)'],
   // dev / data tooling
   ['git', 'version control (read)'],
   ['gh', 'GitHub CLI (read verbs)'],
@@ -509,11 +532,46 @@ function safeSegment(tokens) {
   // here (before the block check) so `dpkg -l`, `apt list`, `pip list`, … are
   // auto-approved while their mutating forms still prompt.
   if (cmd === 'dpkg') {
-    const hasRead = args.some((a) => /^(-l|-L|-s|-S|-W|--list|--listfiles|--status|--search)$/.test(a));
-    const hasWrite = args.some((a) => /^(-i|-r|-P|-b|-X|--install|--remove|--purge|--configure|--unpack|--extract|--build)$/.test(a));
+    // stdout-only inspection: -l/-W list, -L files, -S search, -s/-p status,
+    // --control-list/--control-show metadata. Install/remove/configure/build
+    // and anything naming a .deb are denied.
+    if (args.some((a) => /\.deb$/.test(a))) return false;
+    const hasWrite = args.some((a) => /^(-i|-r|-P|-c|-x|-e|-X|-b|-G|--install|--remove|--purge|--configure|--unpack|--extract|--instdir|--root|--build|--admindir)/.test(a));
+    if (hasWrite) return false;
+    return args.some((a) => /^(-l|-W|-L|-S|-s|-p|--list|--listfiles|--status|--search|--field|--print-avail)$/.test(a));
+  }
+  if (cmd === 'dpkg-query') {
+    // -l list, -f/--field, -W/-w --show, -c control-list, -s status, -p control-show
+    if (args.some((a) => /^--admindir/i.test(a))) return false;
+    return args.some((a) => /^(-l|-L|-f|-W|-w|-c|-s|-p|--list|--field|--show|--showmatch|--control-list|--status|--control-show|--showformat|-F)$/.test(a)
+      || /^--showformat=/i.test(a));
+  }
+  if (cmd === 'dpkg-deb') {
+    const hasRead = args.some((a) => /^(-f|--field|-I|--info|-c|--contents|--fsys-tarfile|--print-avail)$/.test(a) || /^--format=/.test(a));
+    const hasWrite = args.some((a) => /^(-e|--control|-x|--extract|-R|--raw-extract|--build)$/.test(a) || /^-[a-wyz]*e[xR]?[a-wyz]*$/.test(a));
     return hasRead && !hasWrite;
   }
-  if (cmd === 'apt') return ['list', 'search', 'show', 'policy', 'depends'].includes(verbOf(args));
+  if (cmd === 'apt') return ['list', 'search', 'show', 'policy', 'depends', 'rdepends'].includes(verbOf(args));
+  // command builtin: only locating a command is read-only.
+  if (cmd === 'command') return args.some((a) => /^(-v|-V|--version)$/.test(a));
+  // Debian sysv wrappers: only status-style queries, never start/restart.
+  // service NAME ACTION: the action is the second bare word.
+  if (cmd === 'service') {
+    const v = args.filter((a) => !a.startsWith('-'));
+    return ['status', 'reload', 'log-files', 'force-reload'].includes(v[1]);
+  }
+  if (cmd === 'faillock') return args.includes('--user') && !args.some((a) => /^--(reset|clear)/.test(a));
+  if (cmd === 'mount') return args.length === 0 || args.every((a) => /^-l|^--list$/.test(a));
+  if (cmd === 'update-alternatives') {
+    const ok = ['--display', '--list', '--query', '--get-selections'];
+    return args.some((a) => ok.includes(a))
+      && !args.some((a) => /^--(install|remove|set|auto|all|config|force|altdir|admindir)/.test(a));
+  }
+  if (cmd === 'apt-cache') {
+    return ['show', 'showpkg', 'showsrc', 'policy', 'search', 'depends', 'rdepends', 'pkgnames', 'dump', 'dumpavail', 'unmet', 'madison', 'stats'].includes(verbOf(args));
+  }
+  if (cmd === 'apt-config') return verbOf(args) === 'dump';
+  if (cmd === 'apt-mark') return ['show', 'showauto', 'showmanual'].includes(verbOf(args));
   if (cmd === 'rpm') {
     const hasQuery = args.some((a) => /^-q|^--query/.test(a));
     const hasWrite = args.some((a) => /^(-i|-U|-e|-F|--install|--upgrade|--erase|--freshen|--import|--addsign|--rebuild|--recompile|--initdb|--rebuilddb)$/.test(a));

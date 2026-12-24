@@ -24,11 +24,44 @@ def strip_ansi(text):
     return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b[=>]|\x1b\][^\x07]*\x07", "", text)
 
 
+def wait_for_exit(timeout=2.0):
+    """True once the child is gone. Catches ECHILD: reap status is irrelevant."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if done == pid:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def transcript_saved(path):
+    """The :w export exists and holds the session."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            body = f.read()
+    except OSError:
+        return False
+    return (
+        body.count("# LaCLI session ") == 1
+        and body.count("## user") == 1
+        and "remember this line" in body
+    )
+
+
+# Where /save (and the session store) will write: HOME is redirected into the
+# temp dir so a smoke run never touches the developer's real ~/.local/share.
+SAVED_TRANSCRIPT = os.path.join(XDG_ROOT, "vim-transcript.txt")
+
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"] = "xterm-256color"
     os.environ["LACLI_THEME"] = "dark"
     os.environ["XDG_CONFIG_HOME"] = XDG_ROOT
+    os.environ["HOME"] = XDG_ROOT
     os.execvp("node", ["node", BIN])
 else:
     import fcntl
@@ -79,7 +112,19 @@ else:
     # scroll up to reveal top of help in the bottom-pinned viewport
     send("\x1b[5~\x1b[5~\x1b[5~")
     drain(0.6)
-    send("/quit\r")
+    # give the transcript something to export (no endpoint configured, so the
+    # model call fails fast; the user line is still on the transcript)
+    send("remember this line\r")
+    drain(1.2)
+    # vim-style ex commands: ":h" is "/help", ":w <path>" is "/save <path>",
+    # and a colon line that is not a command must reach the model as text.
+    send(":h\r")
+    drain(0.8)
+    send(f":w {SAVED_TRANSCRIPT}\r")
+    drain(0.6)
+    send(":nope not a command\r")
+    drain(0.6)
+    send(":q\r")
     drain(1.0)
 
     try:
@@ -110,6 +155,14 @@ else:
         "prompt char": "❯" in plain,
         "no banner": "version" not in plain.lower(),
         "status line": "custom" in plain and "test-model" in plain,
+        ":h runs help": "/copy" in plain and "copy last answer" in plain,
+        # an unrecognised colon line must not be treated as a slash command
+        ": text is not a command": "unknown command: /nope" not in plain,
+        ":q exits": wait_for_exit(2.0),
+        # single-write-on-exit is asserted at unit level; here we only confirm
+        # the export exists with the session in it (screen frames repeat messages,
+        # so counting "saved →" in the raw stream would measure redraws, not writes)
+        ":w exports the transcript": transcript_saved(SAVED_TRANSCRIPT),
     }
     # Second run: launch with -c in an isolated HOME containing one prior session.
     resume_home = tempfile.mkdtemp(prefix="lacli-resume-smoke-")

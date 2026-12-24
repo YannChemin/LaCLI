@@ -124,11 +124,56 @@ export function buildCommands(app) {
   return cmds;
 }
 
+/** Vim-ish ex commands, typed the way muscle memory types them — `:q` above
+ *  all. They map onto slash commands, so aliases, arguments and `yes=false`
+ *  confirmations all still apply. Anything else colon-led resolves against the
+ *  command registry (`:mode plan`, `:clear`), and anything not found there is
+ *  left alone and sent to the model as ordinary text rather than swallowed. */
+export const EX_COMMANDS = new Map([
+  ['q', 'quit'], ['qa', 'quit'], ['qall', 'quit'], ['quit', 'quit'],
+  ['q!', 'quit'], ['qa!', 'quit'], ['wq', 'quit'], ['wq!', 'quit'],
+  ['x', 'quit'], ['xit', 'quit'], ['exit', 'quit'], ['stop', 'quit'],
+  ['w', 'save'], ['write', 'save'],
+  ['h', 'help'], ['help', 'help'], ['man', 'help'],
+]);
+
+/** Ex commands whose name promises a write: `:wq`/`:x` flush the transcript
+ *  first, because in vim those keys write. Plain `:q` discards, exactly as it
+ *  looks. */
+export const EX_WRITES = new Set(['wq', 'wq!', 'x', 'xit']);
+
+const EX_RE = /^:([A-Za-z][A-Za-z_!?-]*)(?:\s+([\s\S]*))?$/;
+
+/** The command word of a `:cmd` line, lowercased, or null if it is not one. */
+export function exWord(text) {
+  const m = EX_RE.exec(String(text ?? '').trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** True for `:wq`/`:x` — keys whose name promises a write. */
+export function exWrites(text) {
+  return EX_WRITES.has(exWord(text));
+}
+
+/** Rewrite a leading `:cmd` into `/cmd`, or null if it is not a command. */
+export function exToSlash(text, names) {
+  const m = EX_RE.exec(String(text ?? '').trim());
+  if (!m) return null;
+  const word = m[1].toLowerCase();
+  const name = EX_COMMANDS.get(word) ?? (names?.has(word) ? word : undefined);
+  if (!name) return null;
+  return m[2] ? `/${name} ${m[2]}` : `/${name}`;
+}
+
 /** Completion source for the line editor. */
 export function slashCompleter(commands) {
+  const names = new Set(commands.map((c) => c.name));
   return (value) => {
-    if (!value.startsWith('/')) return [];
-    const parts = value.slice(1).split(/\s+/);
+    // ":q<Tab>" completes as if it had been typed "/q<Tab>", so both ways of
+    // opening the registry show the same list.
+    const v = value.startsWith(':') ? `/${value.slice(1)}` : value;
+    if (!v.startsWith('/')) return [];
+    const parts = v.slice(1).split(/\s+/);
     if (parts.length === 1) {
       const prefix = parts[0].toLowerCase();
       return commands
