@@ -1,3 +1,48 @@
+lacli (0.2.6) unstable; urgency=medium
+
+  * Approval modes replace the single auto-approve boolean. Five postures —
+    plan (read, never change), ask (confirm everything), guarded (the old
+    shipped default: free reads and in-folder writes, ask for the rest), auto
+    (act, but a mutating shell command still asks) and yolo (never asks, and
+    records what it stepped over). /mode <name> switches and remembers it;
+    --mode/--plan/--ask/--guarded/--auto/--yes/--yes-always/--yolo/
+    --dangerously-skip-permissions and $LACLI_MODE pick one at startup, and
+    /approve survives as a toggle alias. Config "autoApprove": true maps to
+    the auto mode, so existing configs keep behaving.
+  * Rule table in src/policy.js, derived from the policies of opencode, aider
+    and goose: per-tool and per-pattern rules in config "permissions"
+    ({ "bash": { "git *": "allow" } }, shorthands, or verbose
+    {action,resource,effect} rows), last match wins, no match means ask. Only
+    * and ? are wildcards, a compound command is judged one subcommand at a
+    time, and a denial covering a whole tool hides it from the model.
+  * Answering (a)ll remembers a grant in ~/.config/lacli/permissions.json
+    (atomic write, a file it cannot parse is left alone and reported, never
+    reset); grants are consulted before the read-only classifier and can never
+    undo a deny you wrote. /permissions shows both, /permissions clear drops
+    the grants.
+  * Immutable safety floor: sudo, curl | sh, dd to a device, rm -rf /, forced
+    git push, DROP TABLE, shutdown… ask in every mode; only yolo steps over
+    them, and the transcript says so. Unattended input (a pipe, no answer)
+    turns an ask into a refusal with the reason, never a silent wait.
+  * Modal approval prompt: y (once) · a (always) · n (no) · s (skip the rest
+    of this answer), with mode-appropriate defaults and typing locked until
+    the question is answered.
+  * Auto-compact: LaCLI now tracks how full the model's context window is and
+    summarizes the old turns before the request that would pass half of it,
+    instead of dying on "HTTP 400 … maximum context length is 262144 tokens".
+    src/context.js holds the characters/4 estimate, the per-model window table
+    and the parser that reads a real limit out of a server's refusal; a stated
+    limit is remembered per model, the turn is compacted and sent again once.
+    Prefers the server's reported prompt_tokens over the estimate; a
+    summariser that cannot summarize still trims. autoCompact (on by default),
+    compactAt and contextWindow in config; --context, --autocompact,
+    --no-autocompact, $LACLI_CONTEXT_WINDOW; /compact on|off|status and
+    /context; the status line shows "· 61% ctx" once it is worth watching.
+  * Usage events: llm.js surfaces Anthropic message_start usage, so the fill
+    is the server's own count rather than a guess.
+
+ -- Yann Chemin <yann.chemin@example.com>  Thu, 24 Dec 2026 12:00:00 +0000
+
 lacli (0.2.5) unstable; urgency=medium
 
   * Roll up tool output by default to a single dim hint line so file dumps

@@ -61,9 +61,10 @@ Description: Zen terminal agent with live GNOME theme adaptation
  (dark or light, live) and stays out of the way.
  .
  Features: live GNOME dark/light adaptation, slash commands with tab
- completion, agent tools (read/write/edit/bash/glob/grep), providers
- (Ollama default, OpenAI, Anthropic, Mistral, custom), session
- persistence, zero npm dependencies.
+ completion, agent tools (read/write/edit/bash/glob/grep), approval modes
+ (plan/ask/guarded/auto/yolo) with rules and remembered grants, auto-compact
+ before the model context window fills, providers (Ollama default, OpenAI,
+ Anthropic, Mistral, custom), session persistence, zero npm dependencies.
 License: Unlicense
 CONTROL
 

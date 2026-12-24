@@ -19,6 +19,8 @@ Description: Zen terminal agent with live GNOME theme adaptation
   - Slash commands (/help, /model, /provider, /zen, /theme, ...)
     with tab completion and keyboard shortcuts
   - Agent tools: read, write, edit, bash, glob, grep
+  - Approval modes (plan/ask/guarded/auto/yolo) with rules and grants
+  - Auto-compact: summarizes history before the context window fills
   - Providers: Ollama (default), OpenAI, Anthropic, Mistral, custom
   - Session persistence and --resume
   - Zero npm dependencies; plain Node.js >= 18
