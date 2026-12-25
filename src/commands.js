@@ -182,7 +182,11 @@ export function slashCompleter(commands, opts = {}) {
     if (!v.startsWith('/')) return [];
     const parts = v.slice(1).split(/\s+/);
     if (parts.length === 1) {
-      const prefix = parts[0].toLowerCase();
+      let prefix = parts[0].toLowerCase();
+      // ":w" is an ex alias for /save and /save takes no arguments, so there
+      // is nothing to complete — offering /writes here would complete a
+      // word the user never typed and insert a command they did not mean.
+      if (EX_COMMANDS.get(prefix) === 'save') prefix = '\u0000';
       return commands
         .filter((c) => !c.hidden && c.name.startsWith(prefix))
         .map((c) => ({

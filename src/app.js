@@ -823,7 +823,9 @@ export class App {
     const note = why ? null : (NOTES[d.reason] || d.reason);
 
     let keys = defaultYes ? 'Y/n' : 'y/N';
-    if (canAlways || d.folder) keys = defaultYes ? 'Y/a/f/n/s' : 'y/a/f/n/s';
+    if (canAlways && d.folder) keys = defaultYes ? 'Y/a/f/n/s' : 'y/a/f/n/s';
+    else if (canAlways) keys = defaultYes ? 'Y/a/n/s' : 'y/a/n/s';
+    else if (d.folder) keys = defaultYes ? 'Y/f/n/s' : 'y/f/n/s';
     const line = [
       `${paint(d.required ? 'err' : 'warn', '  ? ', p, { bold: true })} allow ${paint('fg', summary, p)}? ${paint('dim', `[${keys}]`, p)}`,
     ];
