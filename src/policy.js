@@ -29,8 +29,10 @@
 // ---------------------------------------------------------------------------
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, relative, resolve as resolvePath, sep } from 'node:path';
 import { isReadOnlyBash, commandSegments } from './approval.js';
+import { globToRegExp, pathIsInsideDir } from './tools.js';
 
 // ---------------------------------------------------------------------------
 // Matcher — opencode packages/core/src/util/wildcard.ts
@@ -125,6 +127,9 @@ export function expandPermissions(input) {
 
 const ALL_ASK = [{ action: '*', resource: '*', effect: 'ask' }];
 const READS = ['read', 'glob', 'grep', 'mcp_servers', 'mcp_tools'];
+/** Actions that change something on disk and whose resources are absolute
+ *  paths — the only ones a write folder can speak to. */
+const WRITE_ACTIONS = new Set(['write', 'edit', 'bash']);
 
 export const MODES = [
   {
@@ -155,7 +160,8 @@ export const MODES = [
   },
   {
     // goose SmartApprove ("ask only for sensitive tool calls"). This is what
-    // LaCLI always did: reading and querying is free, changing things is not.
+    // LaCLI always did: reading and querying is free, changing things is not,
+    // except inside folders the user opened for writing.
     name: 'guarded',
     label: 'guarded',
     note: 'default — reads free, writes inside the folder free, anything else asks',
@@ -164,6 +170,7 @@ export const MODES = [
       ...ALL_ASK,
     ],
     infer: true,
+    folders: true,
   },
   {
     // goose Auto + opencode --auto + aider --yes-always. Aider's one exception
@@ -408,6 +415,59 @@ export function inferredAllow(action, args = {}, cwd = process.cwd(), request = 
 }
 
 // ---------------------------------------------------------------------------
+// Write folders — a named set of directories the user opened for writing
+//
+// The `guarded` middle ground between "one file at a time" and "everything in
+// cwd": the agent may write freely *inside folders you named* (and anywhere you
+// allow by rule), while reads stay free everywhere. The set is a prompt-time
+// answer, so it is saved beside the other machine-written grants rather than in
+// the hand-authored config; `writes = [...]` in config.json seeds it, and
+// `/writes add|remove <folder>` edits it live.
+// ---------------------------------------------------------------------------
+
+/** `~`, `~/x`, `$HOME/x` → the home directory. */
+export function expandHomeDir(p) {
+  const s = String(p || '');
+  if (s === '~' || s === '$HOME') return homedir();
+  if (s.startsWith('~/') || s.startsWith('$HOME/')) return joinPath(homedir(), s.slice(s.indexOf('/') + 1));
+  return s;
+}
+
+function joinPath(base, rest) {
+  const clean = String(rest || '').replace(/^[/\\]+/, '');
+  return clean ? resolvePath(base, clean) : base;
+}
+
+/** Absolute, `~`/env-expanded, trailing slash gone — how a folder is stored. */
+export function normalizeWriteFolder(p, cwd = process.cwd()) {
+  const raw = String(p || '').trim().replace(/^["']|["']$/g, '');
+  if (!raw) return '';
+  return resolvePath(cwd || process.cwd(), expandHomeDir(raw)).replace(/[/\\]+$/, '') || sep;
+}
+
+/** Parse the `writes` config key: a string, a list, or null when unusable. */
+export function parseWriteFolders(value, cwd = process.cwd()) {
+  const list = value === undefined || value === null
+    ? []
+    : (Array.isArray(value) ? value : [value]);
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string') return null;
+    const dir = normalizeWriteFolder(item, cwd);
+    if (!dir) return null;
+    if (!out.includes(dir)) out.push(dir);
+  }
+  return out;
+}
+
+/** Is this file covered by the open write folders? Absolute on both sides, so
+ *  `..` and symlinks-that-were-written-as-absolute-paths cannot step out. */
+export function folderCoversPath(folders, target) {
+  return (folders || []).some((dir) => pathIsInsideDir(dir, target, '/'));
+}
+
+// ---------------------------------------------------------------------------
 // Remembered grants ("always allow") — human decisions, authoritative over
 // inference, powerless against an authored deny (opencode savedPolicy fallback,
 // goose user bucket). Lives beside the config, not inside it, so a config file
@@ -419,6 +479,12 @@ export class Grants {
     this.store = store; // { load(), save(json) }
     this.entries = [];
     this.corrupt = false;
+    // Folders the user opened for writing (see the write-folders section).
+    // Kept here because this is the file the program owns; `writes` in
+    // config.json seeds it, /writes and the startup prompt change it.
+    this.writeFolders = [];
+    this.writesCorrupt = false;
+    this.dirty = false; // write folders changed in this session, not saved yet
     this.reload();
   }
 
@@ -440,6 +506,9 @@ export class Grants {
         resource: String(r.resource || '*'),
         effect: String(r.effect),
       }));
+    const wf = parseWriteFolders(res && res.writes);
+    this.writesCorrupt = Boolean(res && res.writes !== undefined && res.writes !== null && !wf);
+    this.writeFolders = wf || [];
   }
 
   rules() {
@@ -457,15 +526,48 @@ export class Grants {
       this.entries.push(entry);
       added.push(entry);
     }
-    if (added.length) this.store.save({ permissions: this.entries });
+    if (added.length) this._save();
     return added;
   }
 
   remove(action, resource) {
     const before = this.entries.length;
     this.entries = this.entries.filter((e) => !(e.action === action && e.resource === resource));
-    if (this.entries.length !== before) this.store.save({ permissions: this.entries });
+    if (this.entries.length !== before) this._save();
     return before !== this.entries.length;
+  }
+
+  // --- write folders -------------------------------------------------------
+
+  /** Open a folder for writing. Returns true when it was not already open. */
+  addWriteFolder(p, cwd = process.cwd()) {
+    const dir = normalizeWriteFolder(p, cwd);
+    if (!dir || this.writeFolders.includes(dir)) return false;
+    this.writeFolders.push(dir);
+    this.dirty = true;
+    return true;
+  }
+
+  /** Close a folder again; also matches a nested entry the user typed. */
+  removeWriteFolder(p, cwd = process.cwd()) {
+    const dir = normalizeWriteFolder(p, cwd);
+    const before = this.writeFolders.length;
+    this.writeFolders = this.writeFolders.filter((d) => d !== dir);
+    if (this.writeFolders.length !== before) this.dirty = true;
+    return this.writeFolders.length !== before;
+  }
+
+  /** Persist write folders (only when something changed) and clear dirty. */
+  flushWrites() {
+    if (!this.dirty) return false;
+    this.dirty = false;
+    this._save();
+    return true;
+  }
+
+  /** Write both keys: a partial save must never drop the other list. */
+  _save() {
+    this.store.save({ permissions: this.entries, writes: this.writeFolders });
   }
 }
 
@@ -534,6 +636,10 @@ export class Policy {
     this.cwd = opts.cwd || process.cwd();
     this.interactive = opts.interactive !== false;
     this.repeatLimit = opts.repeatLimit == null ? 3 : opts.repeatLimit;
+    // Folders opened for writing. Usually the Grants object itself (so /writes
+    // and the startup prompt are live for the next tool call); any object with a
+    // `writeFolders` array works.
+    this.writeFolders = opts.writeFolders || this.grants || { writeFolders: [] };
     this._recent = [];
     this.skippedTurn = false; // aider ConfirmGroup: "(S)kip all" for this turn
     this.lastWaived = null;   // floor finding overridden by yolo, for the transcript
@@ -544,6 +650,17 @@ export class Policy {
     if (!mode) throw new Error(`unknown mode: ${name}`);
     this.mode = mode;
     return mode;
+  }
+
+  /** Folders currently open for writing. */
+  folders() {
+    return (this.writeFolders && this.writeFolders.writeFolders) || [];
+  }
+
+  /** Does the current mode let open folders authorise a write? A mode whose
+   *  whole promise is "no prompts" must not be narrowed by them. */
+  usesFolders() {
+    return Boolean(this.mode.folders);
   }
 
   /** Authored layer: mode defaults, then config rules (later wins). */
@@ -636,6 +753,24 @@ export class Policy {
       }
     }
 
+    // 2b. folders opened for writing (/writes, the startup prompt, the config
+    //     `writes` key). A second way to earn trust: the ask is settled because
+    //     every resource lives inside a folder the user named. Like a saved
+    //     grant it can only settle `ask`, never undo an authored deny, and it
+    //     never overrides the risk floor below.
+    let covered = null;
+    if (effect === 'ask' && this.usesFolders() && WRITE_ACTIONS.has(action)) {
+      const folders = this.folders();
+      if (folders.length && resources.length && resources.every((res) => folderCoversPath(folders, res))) {
+        effect = 'allow';
+        reason = null;
+        // Which folder(s) vouched for this; returned as `covered` so the UI can
+        // say where a silent write came from. An authored rule that matched is
+        // still reported as the reason, so this never relabels a config decision.
+        covered = folders.filter((d) => resources.some((res) => folderCoversPath([d], res)));
+      }
+    }
+
     // 3. the floor upgrades an allow to a confirmation that cannot be waived
     //    by a blanket mode; only `yolo` steps over it (recorded, not silent).
     //    A denial always stands: the floor demands a human, and "the user said
@@ -686,6 +821,7 @@ export class Policy {
       reason,
       unattended,
       skipped,
+      covered: covered || [],
       save: canSave ? save : [],
       saveShown: save.length > 0 && !opaque,
       key: `${action} ${resources.join(' ')}`,
