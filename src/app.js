@@ -129,6 +129,7 @@ export class App {
       rules: this.cfg.permissionRules,
       grants: this.grants,
       cwd: this.cwd,
+      writeFolders: this.cfg.writeFolders,
       // An approval nobody can answer must not hang a piped or scripted run
       // (opencode Unattended, goose headless config check).
       interactive: opts.interactive != null ? opts.interactive

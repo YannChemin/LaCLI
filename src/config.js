@@ -194,6 +194,25 @@ export class Config {
     return expandPermissions(this.file.permissions);
   }
 
+  /** Folders opened for writing (`"writes": ["~/src", ...]` in the config).
+   *  An authored allow, so it is read with the other rules; paths and `~` are
+   *  expanded where they are used (policy.js), so an unparseable config `writes`
+   *  never throws here. */
+  get writeFolders() {
+    const w = this.file.writes;
+    if (!w) return [];
+    return Array.isArray(w) ? w : [w];
+  }
+
+  /** Persist a folder opened for writing, so it survives the session. */
+  addWriteFolder(dir) {
+    const list = Array.isArray(this.file.writes) ? this.file.writes.slice() : [];
+    if (!list.includes(dir)) list.push(dir);
+    this.file.writes = list;
+    saveConfigFile(this.file);
+    return list;
+  }
+
   setMode(name) {
     const mode = modeNamed(name);
     if (!mode) throw new Error(`unknown mode: ${name}`);
