@@ -173,8 +173,8 @@ export function exToSlash(text, names) {
 }
 
 /** Completion source for the line editor. */
-export function slashCompleter(commands) {
-  const names = new Set(commands.map((c) => c.name));
+export function slashCompleter(commands, opts = {}) {
+  const root = () => opts.app?.cwd ?? process.cwd();
   return (value) => {
     // ":q<Tab>" completes as if it had been typed "/q<Tab>", so both ways of
     // opening the registry show the same list.
@@ -220,7 +220,7 @@ export function slashCompleter(commands) {
       const dirPart = cut >= 0 ? word.slice(0, cut) || '/' : '';
       const stem = cut >= 0 ? word.slice(cut + 1) : word;
       let names;
-      try { names = readdirSync(path.resolve(app.cwd, dirPart)); } catch { return []; }
+      try { names = readdirSync(path.resolve(root(), dirPart)); } catch { return []; }
       return names
         .filter((n) => n.startsWith(stem) && n !== stem && !n.startsWith('.'))
         .slice(0, 12)

@@ -107,7 +107,7 @@ export class App {
     });
     this.commands = buildCommands(this);
     this.commandNames = new Set(this.commands.map((c) => c.name));
-    this.slashComplete = slashCompleter(this.commands);
+    this.slashComplete = slashCompleter(this.commands, { app: this });
     this.bashComplete = bashCompleter();
     this.messages = [];
     this.sessionId = randomUUID();
