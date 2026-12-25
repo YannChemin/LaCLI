@@ -4,6 +4,8 @@
 
 import { READONLY_COMMANDS, GIT_READ_SUBCOMMANDS } from './approval.js';
 import { MODES } from './policy.js';
+import { readdirSync } from 'node:fs';
+import path from 'node:path';
 
 // Greenlisted read-only command names (sorted) and their one-line descriptions.
 const CMD_NAMES = READONLY_COMMANDS.map(([name]) => name).sort();
@@ -66,6 +68,11 @@ export function buildCommands(app) {
       name: 'permissions',
       description: 'show the approval rules and remembered grants  [/permissions clear]',
       run: (args) => app.cmdPermissions(args),
+    },
+    {
+      name: 'writes',
+      description: 'folders open for writing  [/writes add|remove <folder>]',
+      run: (args) => app.cmdWrites(args),
     },
     {
       name: 'approve',
@@ -200,6 +207,27 @@ export function slashCompleter(commands) {
       return ['clear']
         .filter((s) => s.startsWith(parts[1].toLowerCase()) && s !== parts[1].toLowerCase())
         .map((s) => ({ label: s, insert: `/permissions ${s}`, description: 'drop remembered grants' }));
+    }
+    if (parts.length === 2 && parts[0] === 'writes') {
+      return ['add', 'remove']
+        .filter((s) => s.startsWith(parts[1].toLowerCase()) && s !== parts[1].toLowerCase())
+        .map((s) => ({ label: s, insert: `/writes ${s} `, description: s === 'add' ? 'open a folder for writing' : 'close a folder' }));
+    }
+    // "/writes add sr<tab>" offers the launch folder's sub-folders.
+    if (parts.length === 3 && parts[0] === 'writes' && ['add', 'remove'].includes(parts[1].toLowerCase())) {
+      const word = parts[2];
+      const cut = word.lastIndexOf('/');
+      const dirPart = cut >= 0 ? word.slice(0, cut) || '/' : '';
+      const stem = cut >= 0 ? word.slice(cut + 1) : word;
+      let names;
+      try { names = readdirSync(path.resolve(app.cwd, dirPart)); } catch { return []; }
+      return names
+        .filter((n) => n.startsWith(stem) && n !== stem && !n.startsWith('.'))
+        .slice(0, 12)
+        .map((n) => {
+          const full = dirPart === '/' ? `/${n}` : `${dirPart}/${n}`;
+          return { label: `${full}/`, insert: `/writes ${parts[1]} ${full}`, description: 'folder' };
+        });
     }
     return [];
   };

@@ -490,6 +490,16 @@ export function folderCoversPath(folders, target) {
   return (folders || []).some((dir) => pathIsInsideDir(dir, target, '/'));
 }
 
+/** What is open right now, for `/writes`: the floor (config, the user's own
+ *  hand) and the answer (grants, what the tool asked for). */
+export function describeWriteFolders(grants, configWriteFolders) {
+  return {
+    configured: Array.isArray(configWriteFolders) ? configWriteFolders.slice() : [],
+    granted: ((grants && grants.writeFolders) || []).slice(),
+    all: allWriteFolders(grants, configWriteFolders),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Remembered grants ("always allow") — human decisions, authoritative over
 // inference, powerless against an authored deny (opencode savedPolicy fallback,
