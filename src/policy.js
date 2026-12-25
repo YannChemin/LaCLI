@@ -316,7 +316,10 @@ function pathResource(path, cwd) {
 }
 
 /** The folder a path lives in (`''` when it is the launch folder itself). */
-function parentDir(resource) {
+/** The folder a path sits in, without touching the disk (a new file has no
+ *  dirname() answer yet). Stops at the launch folder — above it there is
+ *  nothing to offer. */
+export function parentDir(resource) {
   const text = String(resource || '');
   const cut = text.lastIndexOf('/');
   return cut > 0 ? text.slice(0, cut) : '';
@@ -729,6 +732,7 @@ export class Policy {
   decide(action, args = {}) {
     const request = requestFor(action, args, this.cwd);
     const { resources, opaque, save } = request;
+    // Whether the request stays inside the launch folder (writes only).
 
     // 1. floor — computed even in `yolo`, so the transcript can say what was
     //    stepped over rather than pretending the command looked harmless.
@@ -759,14 +763,13 @@ export class Policy {
     //     grant it can only settle `ask`, never undo an authored deny, and it
     //     never overrides the risk floor below.
     let covered = null;
-    if (effect === 'ask' && this.usesFolders() && WRITE_ACTIONS.has(action)) {
+    if (effect === 'ask' && this.usesFolders() && WRITE_ACTIONS.has(action) && request.inside !== false) {
       const folders = this.folders();
       if (folders.length && resources.length && resources.every((res) => folderCoversPath(folders, res))) {
         effect = 'allow';
-        reason = null;
         // Which folder(s) vouched for this; returned as `covered` so the UI can
-        // say where a silent write came from. An authored rule that matched is
-        // still reported as the reason, so this never relabels a config decision.
+        // say where a silent write came from. The original reason is left alone,
+        // so /permissions still says whether a rule or a grant settled it.
         covered = folders.filter((d) => resources.some((res) => folderCoversPath([d], res)));
       }
     }
@@ -811,6 +814,18 @@ export class Policy {
     // (opencode: no save patterns ⇒ no always button; goose hides it behind a
     // security alert).
     const canSave = !opaque && !required && save.length > 0 && effect === 'ask';
+    // A write also offers the folder it sits in: saying yes to src/app.js
+    // usually means "and the rest of src", and /writes is the same promise
+    // asked the other way round. Only when the path is inside the launch folder
+    // and no existing folder grant already covers it (then nothing is asked).
+    let folder = '';
+    if (canSave && request.inside && WRITE_ACTIONS.has(action)) {
+      const parent = parentDir(resources[0] || '');
+      const folders = this.folders();
+      if (parent && !folderCoversPath(folders, parent) && !this.grants?.writeFolderCovers(parent)) {
+        folder = parent;
+      }
+    }
 
     return {
       action,
@@ -823,6 +838,9 @@ export class Policy {
       skipped,
       covered: covered || [],
       save: canSave ? save : [],
+      // The folder an "f" would open for writing, or '' when there is nothing
+      // to offer (outside the launch folder, already covered, not a write).
+      folder,
       saveShown: save.length > 0 && !opaque,
       key: `${action} ${resources.join(' ')}`,
     };

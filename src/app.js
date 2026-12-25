@@ -125,19 +125,23 @@ export class App {
     this.sessionCandidates = [];
     this.grants = new Grants(grantsStore(opts.grantsFile || PERMISSIONS_PATH));
     if (opts.mode) this.grants.mode = opts.mode;
-    /* Folders opened for writing, so edits there need no prompt: the config's
-     * `"writes"` plus whatever this machine has granted. The working folder is
-     * offered at start (app.start) — the question neither aider nor opencode
-     * asks, because both assume the checkout you launched them in is yours to
-     * edit. `writePrompted` keeps it to one offer per session. */
-    this.writeFolders = expandWriteFolders([...this.cfg.writeFolders, ...this.grants.writeFolders]);
+    /* Folders opened for writing, so edits there need no prompt. The config's
+     * `"writes"` seed the live list (this session only — they already live in
+     * the config), and folders granted at an ask are added to it and persisted
+     * in PERMISSIONS_PATH. The working folder is offered at start (app.start) —
+     * the question neither aider nor opencode asks, because both assume the
+     * checkout you launched them in is yours to edit. `writePrompted` keeps it
+     * to one offer per session. */
+    this.configWriteFolders = [...this.cfg.writeFolders];
     this.writePrompted = false;
     this.policy = new Policy({
       mode: opts.mode || this.cfg.mode,
       rules: this.cfg.permissionRules,
       grants: this.grants,
       cwd: this.cwd,
-      writeFolders: this.writeFolders,
+      // Both sources stay separate: `"writes"` is the project's say-so (lives in
+      // the config, this session only), `grants` is this machine's, persisted.
+      configWriteFolders: this.configWriteFolders,
       // An approval nobody can answer must not hang a piped or scripted run
       // (opencode Unattended, goose headless config check).
       interactive: opts.interactive != null ? opts.interactive
