@@ -130,8 +130,8 @@ export class App {
      * offered at start (app.start) — the question neither aider nor opencode
      * asks, because both assume the checkout you launched them in is yours to
      * edit. `writePrompted` keeps it to one offer per session. */
-    this.writeFolders = dedupe([...this.cfg.writeFolders, ...this.grants.writeFolders]);
-    this.writePrompted = true;
+    this.writeFolders = expandWriteFolders([...this.cfg.writeFolders, ...this.grants.writeFolders]);
+    this.writePrompted = false;
     this.policy = new Policy({
       mode: opts.mode || this.cfg.mode,
       rules: this.cfg.permissionRules,
