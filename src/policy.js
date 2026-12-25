@@ -325,6 +325,22 @@ export function parentDir(resource) {
   return cut > 0 ? text.slice(0, cut) : '';
 }
 
+/** Every folder currently open for writing: the machine's saved set plus the
+ *  config's `"writes"`. Both are *live* arrays, so `/writes` changing either
+ *  one shows up in the next decision with nothing rewired — which is why the
+ *  Policy holds the arrays instead of a snapshot of them. */
+export function allWriteFolders(grants, configWriteFolders) {
+  return [...(grants?.writeFolders || []), ...(configWriteFolders || [])];
+}
+
+/** Where a "yes, this folder always" answer belongs. A folder the config's
+ *  `"writes"` already opened is the project's own doing and already lives in
+ *  the config file, so there is nothing to remember; anything else is this
+ *  machine's answer and goes to PERMISSIONS_PATH. */
+export function folderSavePath(f, configWriteFolders) {
+  return folderCoversPath(configWriteFolders, f) ? null : f;
+}
+
 /** The patterns an "always allow" on a read or a search answers with: the
  *  folder itself and everything under it. Nothing is offered for the launch
  *  folder as a whole, because `*` would reach outside it too; scope a
@@ -348,9 +364,13 @@ export function requestFor(action, args = {}, cwd = process.cwd()) {
     }
     case 'write':
     case 'edit': {
-      const { resource, inside } = pathResource(args.path, cwd);
+      const { resource, inside, target } = pathResource(args.path, cwd);
       return {
         resources: [resource],
+        // Absolute, for the folder checks below: the writeFolders list stores
+        // absolute paths, and a project-relative resource would compare against
+        // them as `/src` vs `/home/you/proj/src` and quietly never match.
+        target,
         opaque: false,
         // Grant the one file, not the tool: an exact path has no wildcard, so
         // it only ever matches itself. Goose pins a remembered write approval
@@ -639,10 +659,11 @@ export class Policy {
     this.cwd = opts.cwd || process.cwd();
     this.interactive = opts.interactive !== false;
     this.repeatLimit = opts.repeatLimit == null ? 3 : opts.repeatLimit;
-    // Folders opened for writing. Usually the Grants object itself (so /writes
-    // and the startup prompt are live for the next tool call); any object with a
-    // `writeFolders` array works.
-    this.writeFolders = opts.writeFolders || this.grants || { writeFolders: [] };
+    // Folders opened for writing: the machine's saved set (the live array on
+    // the Grants object, so /writes and an approval answer take effect on the
+    // next tool call) plus the config's `"writes"`, which live in the config
+    // file. Either source may be omitted.
+    this.configWriteFolders = opts.configWriteFolders || [];
     this._recent = [];
     this.skippedTurn = false; // aider ConfirmGroup: "(S)kip all" for this turn
     this.lastWaived = null;   // floor finding overridden by yolo, for the transcript
@@ -655,9 +676,17 @@ export class Policy {
     return mode;
   }
 
-  /** Folders currently open for writing. */
+  /** Folders currently open for writing: the machine's set and the config's. */
   folders() {
-    return (this.writeFolders && this.writeFolders.writeFolders) || [];
+    return allWriteFolders(this.grants, this.configWriteFolders);
+  }
+
+  /** Would this path be allowed as a write right now — by an open folder, a
+   *  remembered grant or an authored rule? Used to decide whether there is
+   *  anything worth asking about at all. */
+  wouldAllowWrite(path) {
+    const d = this.decide('write', { path });
+    return d.effect === 'allow';
   }
 
   /** Does the current mode let open folders authorise a write? A mode whose
@@ -732,7 +761,6 @@ export class Policy {
   decide(action, args = {}) {
     const request = requestFor(action, args, this.cwd);
     const { resources, opaque, save } = request;
-    // Whether the request stays inside the launch folder (writes only).
 
     // 1. floor — computed even in `yolo`, so the transcript can say what was
     //    stepped over rather than pretending the command looked harmless.
@@ -763,14 +791,15 @@ export class Policy {
     //     grant it can only settle `ask`, never undo an authored deny, and it
     //     never overrides the risk floor below.
     let covered = null;
-    if (effect === 'ask' && this.usesFolders() && WRITE_ACTIONS.has(action) && request.inside !== false) {
+    const folderTool = action === 'write' || action === 'edit';
+    if (effect === 'ask' && folderTool && request.target && this.usesFolders() && request.inside !== false) {
       const folders = this.folders();
-      if (folders.length && resources.length && resources.every((res) => folderCoversPath(folders, res))) {
+      if (folders.length && folderCoversPath(folders, request.target)) {
         effect = 'allow';
-        // Which folder(s) vouched for this; returned as `covered` so the UI can
-        // say where a silent write came from. The original reason is left alone,
-        // so /permissions still says whether a rule or a grant settled it.
-        covered = folders.filter((d) => resources.some((res) => folderCoversPath([d], res)));
+        // Which folder vouched for it, so the UI can say where a silent write
+        // came from. `reason` is left alone, so /permissions still reports
+        // whether a rule or a remembered grant settled the call.
+        covered = folders.filter((d) => folderCoversPath([d], request.target));
       }
     }
 
@@ -819,11 +848,15 @@ export class Policy {
     // asked the other way round. Only when the path is inside the launch folder
     // and no existing folder grant already covers it (then nothing is asked).
     let folder = '';
-    if (canSave && request.inside && WRITE_ACTIONS.has(action)) {
-      const parent = parentDir(resources[0] || '');
+    // Where opening that folder would be written: null means the config's
+    // `"writes"` already covers it, so there is nothing to remember.
+    let saveFolder = null;
+    if (canSave && folderTool && request.inside && request.target) {
+      const parent = parentDir(request.target);
       const folders = this.folders();
-      if (parent && !folderCoversPath(folders, parent) && !this.grants?.writeFolderCovers(parent)) {
+      if (parent && !folderCoversPath(folders, parent)) {
         folder = parent;
+        saveFolder = folderSavePath(parent, this.configWriteFolders);
       }
     }
 
@@ -841,6 +874,7 @@ export class Policy {
       // The folder an "f" would open for writing, or '' when there is nothing
       // to offer (outside the launch folder, already covered, not a write).
       folder,
+      saveFolder,
       saveShown: save.length > 0 && !opaque,
       key: `${action} ${resources.join(' ')}`,
     };
