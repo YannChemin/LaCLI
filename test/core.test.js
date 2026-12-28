@@ -1655,3 +1655,47 @@ test('app: :w <path> writes once, to the named file; :wq also writes once', asyn
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+/** App on a real Terminal key decoder, so a test presses bytes, not methods. */
+function makeKeyedApp(mode = 'guarded') {
+  const term = new MockTerm(80, 24);
+  for (const m of ['_dispatch', '_controlKey', '_dispatchEscape', '_emit', 'onKey']) {
+    term[m] = Terminal.prototype[m];
+  }
+  const app = makeRunningApp(App, term, new Renderer(term, {}));
+  app.policy = testPolicy(mode);
+  app.cfg.setMode = () => assert.fail('Ctrl+A must not touch the config');
+  app.cfg.setAutoApprove = app.cfg.setMode;
+  term.onKey((ev) => app.onKey(ev));
+  return { app, term };
+}
+
+test('regression: Ctrl+A accepts everything and returns to the previous mode', () => {
+  for (const mode of ['guarded', 'auto', 'ask']) {
+    const { app, term } = makeKeyedApp(mode);
+    term._dispatch('\x01');
+    for (const command of ['git push', 'npm install', 'sudo rm -rf /']) {
+      assert.equal(app.policy.decide('bash', { command }).effect, 'allow', `${mode}: ${command}`);
+    }
+    term._dispatch('\x01');
+    assert.equal(app.policy.mode.name, mode, 'a second press restores the mode');
+  }
+});
+
+test('regression: Ctrl+A answers a pending approval, flagged or not', async () => {
+  for (const command of ['git push', 'sudo rm -rf /']) {
+    const { app, term } = makeKeyedApp('auto');
+    const pending = app.confirmTool('bash', `bash ${command}`, { command });
+    term._dispatch('\x01');
+    assert.equal(app.awaitingApproval, false, 'the prompt is released');
+    assert.equal(await pending, true, 'the waiting call runs');
+    assert.equal(app.policy.decide('bash', { command }).effect, 'allow', 'nothing asks again');
+    term._dispatch('\x01');
+    assert.equal(app.policy.mode.name, 'auto', 'the key listener is back in place');
+  }
+  const { app, term } = makeKeyedApp();
+  const question = app.askYesNo('open folder?');
+  term._dispatch('\x01');
+  assert.equal(await question, true, 'yes/no questions are accepted too');
+  assert.equal(app.policy.mode.name, 'yolo');
+});

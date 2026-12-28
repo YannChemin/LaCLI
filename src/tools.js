@@ -1,9 +1,8 @@
-import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { join, resolve, relative, dirname, sep } from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { tmpdir } from 'node:os';
 
-const execFileAsync = promisify(execFile);
+import { JobManager, formatDuration, readLog } from './jobs.js';
 
 const MAX_OUTPUT = 20_000;      // chars kept from any tool output
 const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -14,6 +13,26 @@ export function setMcpManager(mgr) { _mcpManager = mgr; }
 function truncate(s, max = MAX_OUTPUT) {
   if (s.length <= max) return s;
   return s.slice(0, max) + `\n… [truncated, ${s.length - max} chars omitted]`;
+}
+
+const WILL_TELL = 'You will get a message when it ends, so do not poll: do other useful work, or end your turn.';
+
+// The app passes its own manager; a bare runTool() call gets a private one.
+let _ownJobs = null;
+function jobsOf(ctx) {
+  return ctx.jobs || (_ownJobs ??= new JobManager({ dir: mkdtempSync(join(tmpdir(), 'lacli-jobs-')) }));
+}
+
+function exitLine(jobs, job) {
+  if (job.stopped || job.error) return jobs.describe(job);
+  return job.signal ? `killed by ${job.signal}` : `exit ${job.code}`;
+}
+
+function jobReport(jobs, id) {
+  const job = jobs.get(id);
+  if (!job) return `Error: no job ${id}. Known jobs: ${jobs.list().map((j) => j.id).join(', ') || 'none'}`;
+  if (job.ended) job.reported = true; // the model has the result now
+  return `job ${job.id} — ${jobs.describe(job)}\n$ ${job.command}\n${readLog(job.log, MAX_OUTPUT).text}`;
 }
 
 function withinCwd(p, cwd) {
@@ -95,29 +114,101 @@ const tools = {
 
   bash: {
     name: 'bash',
-    description: 'Run a shell command in the working directory. Returns stdout+stderr. Long-running commands should be avoided.',
+    description: 'Run a shell command in the working directory. Returns its output. '
+      + 'A command still running after timeout_ms is not killed: it continues as a numbered background job. '
+      + 'Set background to true for anything expected to take over a minute (builds, downloads, long tests), instead of using & or nohup. '
+      + 'You are told automatically when a background job ends.',
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string', description: 'Shell command to run' },
-        timeout_ms: { type: 'number', description: 'Timeout in milliseconds (default 30000, max 120000)' },
+        timeout_ms: { type: 'number', description: 'How long to wait for the result before the command moves to the background (default 30000, max 120000)' },
+        background: { type: 'boolean', description: 'Start it as a background job and return at once' },
       },
       required: ['command'],
     },
     async run(args, ctx) {
-      const timeout = Math.min(args.timeout_ms || 30_000, 120_000);
-      try {
-        const { stdout, stderr } = await execFileAsync('bash', ['-c', args.command], {
-          cwd: ctx.cwd,
-          timeout,
-          maxBuffer: 4 * 1024 * 1024,
-          env: { ...process.env, PAGER: 'cat' },
-        });
-        return truncate(`$ ${args.command}\n${stdout}${stderr ? `\n--- stderr ---\n${stderr}` : ''}`);
-      } catch (err) {
-        const out = `${err.stdout || ''}${err.stderr || ''}`;
-        return truncate(`$ ${args.command}\nexit ${err.code ?? '?'}\n${out}`);
+      const jobs = jobsOf(ctx);
+      const job = jobs.start(String(args.command ?? ''), { cwd: ctx.cwd, goal: ctx.goal, epoch: ctx.epoch });
+      const head = `$ ${args.command}\n`;
+      if (args.background) {
+        jobs.toBackground(job);
+        return `${head}Started as background job ${job.id} (log: ${job.log}). ${WILL_TELL}`;
       }
+      const wait = Math.min(Number(args.timeout_ms) > 0 ? Number(args.timeout_ms) : 30_000, 120_000);
+      const why = await jobs.wait(job, wait, ctx.signal);
+      if (why === 'aborted') {
+        await jobs.kill(job, 'user');
+        const { text } = readLog(job.log, MAX_OUTPUT);
+        jobs.discard(job);
+        return `${head}Interrupted by the user.\n${text}`;
+      }
+      if (why !== 'ended') {
+        jobs.toBackground(job);
+        const { text } = readLog(job.log, MAX_OUTPUT);
+        const what = why === 'timeout'
+          ? `Still running after ${formatDuration(wait)}, so it continues as background job ${job.id}`
+          : `The shell exited with ${job.code}, but processes it started are still running: they are background job ${job.id}`;
+        return `${head}${what} (log: ${job.log}). ${WILL_TELL}\n--- output so far ---\n${text}`;
+      }
+      const { text, omitted } = readLog(job.log, MAX_OUTPUT);
+      if (!omitted) jobs.discard(job);
+      return head + (job.code === 0 && !job.stopped ? '' : `${exitLine(jobs, job)}\n`) + text;
+    },
+  },
+
+  job_output: {
+    name: 'job_output',
+    description: 'Show the state and output of a background job, or list all jobs when no number is given. Do not poll with it: you are told when a job ends.',
+    parameters: {
+      type: 'object',
+      properties: { job: { type: 'number', description: 'Job number' } },
+      required: [],
+    },
+    async run(args, ctx) {
+      const jobs = jobsOf(ctx);
+      if (args.job == null) {
+        return jobs.list().map((j) => `job ${j.id} — ${jobs.describe(j)} — ${j.command}`).join('\n') || 'No background jobs.';
+      }
+      return jobReport(jobs, args.job);
+    },
+  },
+
+  job_wait: {
+    name: 'job_wait',
+    description: 'Wait for a background job when you can do nothing useful without its result and it should end soon. Otherwise carry on, or end your turn: you are told when it ends.',
+    parameters: {
+      type: 'object',
+      properties: {
+        job: { type: 'number', description: 'Job number' },
+        timeout_ms: { type: 'number', description: 'Longest wait in milliseconds (default 60000, max 600000)' },
+      },
+      required: ['job'],
+    },
+    async run(args, ctx) {
+      const jobs = jobsOf(ctx);
+      const job = jobs.get(args.job);
+      if (job) {
+        const ms = Math.min(Number(args.timeout_ms) > 0 ? Number(args.timeout_ms) : 60_000, 600_000);
+        await jobs.wait(job, ms, ctx.signal);
+      }
+      return jobReport(jobs, args.job);
+    },
+  },
+
+  job_kill: {
+    name: 'job_kill',
+    description: 'Stop a background job and everything it started.',
+    parameters: {
+      type: 'object',
+      properties: { job: { type: 'number', description: 'Job number' } },
+      required: ['job'],
+    },
+    async run(args, ctx) {
+      const jobs = jobsOf(ctx);
+      const job = jobs.get(args.job);
+      if (job) await jobs.kill(job, 'agent');
+      return jobReport(jobs, args.job);
     },
   },
 

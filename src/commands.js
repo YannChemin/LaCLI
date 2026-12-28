@@ -76,8 +76,13 @@ export function buildCommands(app) {
     },
     {
       name: 'approve',
-      description: 'toggle auto-approve of tool actions (shorthand for /mode auto)',
+      description: 'toggle auto-approve of tool actions (shorthand for /mode auto; Ctrl+A accepts everything)',
       run: () => app.cmdApprove(),
+    },
+    {
+      name: 'jobs',
+      description: 'background jobs  [/jobs kill <n>] [/jobs checkin on|off]',
+      run: (args) => app.cmdJobs(args),
     },
     {
       name: 'copy',

@@ -175,6 +175,20 @@ export class Config {
       : Number(process.env.LACLI_CONTEXT_WINDOW) > 0
         ? Number(process.env.LACLI_CONTEXT_WINDOW)
         : null;
+    const positive = (v, fallback) => (Number(v) > 0 ? Number(v) : fallback);
+    // Model requests per message before LaCLI stops and says so.
+    this.maxSteps = Math.ceil(positive(this.file.maxSteps, 24));
+    // Silence from the model server before the request is retried. Node gives
+    // up on its own at 300 s, so a larger number has no effect.
+    this.stallMs = positive(this.file.stallSeconds, 290) * 1000;
+    // Turns that finished jobs may start on their own between two messages.
+    this.jobWakeLimit = Math.ceil(positive(this.file.jobWakeLimit, 10));
+    // Off by default: wake the agent once when a job has printed nothing for
+    // `jobCheckinMinutes`, so it can judge whether the job is stuck.
+    this.jobCheckins = process.env.LACLI_JOB_CHECKINS
+      ? process.env.LACLI_JOB_CHECKINS === '1'
+      : this.file.jobCheckins === true;
+    this.jobCheckinMinutes = positive(this.file.jobCheckinMinutes, 5);
   }
 
   get providerDef() {
@@ -253,6 +267,13 @@ export class Config {
     this.file.autoCompact = this.autoCompact;
     saveConfigFile(this.file);
     return this.autoCompact;
+  }
+
+  setJobCheckins(on) {
+    this.jobCheckins = Boolean(on);
+    this.file.jobCheckins = this.jobCheckins;
+    saveConfigFile(this.file);
+    return this.jobCheckins;
   }
 
   /** List models of one provider: static registry + live discovery for

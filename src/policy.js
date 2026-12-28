@@ -126,7 +126,9 @@ export function expandPermissions(input) {
 // ---------------------------------------------------------------------------
 
 const ALL_ASK = [{ action: '*', resource: '*', effect: 'ask' }];
-const READS = ['read', 'glob', 'grep', 'mcp_servers', 'mcp_tools'];
+// The job tools only reach jobs LaCLI started, whose command was already approved.
+const JOB_TOOLS = ['job_output', 'job_wait', 'job_kill'];
+const READS = ['read', 'glob', 'grep', 'mcp_servers', 'mcp_tools', ...JOB_TOOLS];
 /** Actions that change something on disk and whose resources are absolute
  *  paths — the only ones a write folder can speak to. */
 const WRITE_ACTIONS = new Set(['write', 'edit', 'bash']);
@@ -416,6 +418,9 @@ export function inferredAllow(action, args = {}, cwd = process.cwd(), request = 
     case 'grep':
     case 'mcp_servers':
     case 'mcp_tools':
+    case 'job_output':
+    case 'job_wait':
+    case 'job_kill':
       return true;
     case 'bash': {
       const command = String(args.command || '');
@@ -751,6 +756,8 @@ export class Policy {
 
   /** Repeated identical call (goose RepetitionInspector, opencode V1 doom_loop). */
   noteRepeat(key) {
+    // Looking at a job again is waiting, not a loop.
+    if (/^job_/.test(key)) return false;
     this._recent.push(key);
     if (this._recent.length > 8) this._recent.shift();
     if (!this.repeatLimit) return false;

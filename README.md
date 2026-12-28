@@ -86,7 +86,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.2.6_all.deb
+sudo dpkg -i dist/lacli_0.2.9_all.deb
 lacli
 ```
 
@@ -127,6 +127,7 @@ startup.
 | `/theme auto\|dark\|light` | force the color theme |
 | `/context` | how full the model's window is and where the limit came from |
 | `/compact [on\|off\|status]` | summarize and shrink conversation history now, or set the habit |
+| `/jobs [kill <n> \| checkin on\|off]` | list background jobs, stop one, or switch the check-in on silent jobs |
 | `/save` | save transcript to a file |
 | `/mode [plan\|ask\|guarded\|auto\|yolo]` | show or set the approval mode |
 | `/permissions [clear]` | show the rules and remembered grants, or drop them |
@@ -158,6 +159,7 @@ is one LaCLI does not know, so it goes to the model as a question.
 | `ctrl+t` | roll up / expand tool output details |
 | `enter` (while running) | queue the line; it runs after the current turn (Esc still interrupts) |
 | `y` `a` `n` `s` (while an approval waits) | run once · always remember · decline · skip the rest of this answer |
+| `ctrl+a` | accept everything for this session (also answers a waiting approval); again to go back |
 | `ctrl+l` | redraw |
 | `esc` | interrupt |
 | `ctrl+d` / `ctrl+c` | quit (on empty line) |
@@ -197,7 +199,13 @@ keeps working as `auto`).
 | `a` | run it, and remember the pattern shown so its family never asks again |
 | `n` | decline this one |
 | `s` | decline this one and the rest of this answer (the turn keeps going) |
+| `ctrl+a` | run it, and accept everything after it |
 | `enter` | the mode's default: yes in `ask`, no everywhere else |
+
+`ctrl+a` works at any time, not only at a prompt. It switches the session to
+`yolo`, so mutating shell commands and the risk floor stop asking too; rules you
+wrote in `config.json` still apply. It is never saved: pressing it again returns
+to the previous mode, and the next start uses the configured one.
 
 The prompt says what it is asking about: a risk the floor spotted, or the third
 identical call in a row. Those two offer no `a` — there is nothing general to
@@ -271,6 +279,35 @@ overrides even `auto`, and the "do not retry" decline text are
 [goose](https://github.com/aaif-goose/goose)'s. The yes-default prompt, the one
 command class no blanket mode may cover, and `(a)ll` / `(s)kip all` grouping are
 [aider](https://github.com/Aider-AI/aider)'s.
+
+## Background jobs
+
+A model only exists while a request is running, so it cannot wait for anything
+by itself. LaCLI does the waiting:
+
+- `bash` with `background: true` returns at once with a job number. A command
+  that outlasts its timeout (30 s by default) becomes a job too, instead of being
+  killed, and so do processes left behind by `command &`.
+- When a job ends, the agent gets its exit status, its last output and the
+  request it was started for. If the agent is idle this starts a new turn; if it
+  is working, the news goes out with its next request.
+- The agent can use `job_output`, `job_wait` and `job_kill`; you have `/jobs`.
+
+Jobs start at most `"jobWakeLimit"` turns (10) between two of your messages.
+After Esc nothing resumes until you write again; the results are then included.
+Jobs keep running when you quit: LaCLI prints their process group and log file.
+Logs live in `~/.local/share/lacli/jobs/` for 14 days. Commands have no terminal,
+so `sudo` cannot ask for a password.
+
+**Check-in (off by default).** With `/jobs checkin on`, a job that prints nothing
+for a few minutes wakes the agent once, so it can judge whether the job is stuck.
+In the config: `"jobCheckins": true` and `"jobCheckinMinutes": 5`;
+`LACLI_JOB_CHECKINS=1` or `0` overrides it for one run. It costs a model request per
+silent job, which is why it is off.
+
+LaCLI also follows up on truncated and empty replies, retries when the model
+server is silent for `"stallSeconds"` (290), and says so when it stops after
+`"maxSteps"` requests (24).
 
 ## Context window & auto-compact
 

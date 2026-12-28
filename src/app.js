@@ -14,7 +14,8 @@ import {
   detectTheme, watchGnomeTheme, paletteFromGnome, paint, RESET, BOLD, DIM, ITALIC, fg, bg,
 } from './theme.js';
 import { Config, CONFIG_PATH, PERMISSIONS_PATH, anthropicKeySource } from './config.js';
-import { chatStream, LLMError } from './llm.js';
+import { chatStream, LLMError, TRUNCATED } from './llm.js';
+import { JobManager, formatDuration, lastLines, metaMonitorSlots } from './jobs.js';
 import { TOOL_DEFS, runTool, setMcpManager } from './tools.js';
 import { buildCommands, slashCompleter, bashCompleter, exToSlash, exWrites } from './commands.js';
 import { copyToClipboard } from './clipboard.js';
@@ -34,9 +35,14 @@ You help with coding tasks: reading, writing, editing files, running commands, s
 Work directly and efficiently. Prefer small, verifiable steps.
 When a task is done, say so briefly. Never pad answers.
 Use tools when they help; do not narrate every tool call at length.
+Run anything slow with bash background:true. When such a job ends you get an automatic message with its result: pick the task up again from there. Until then do other useful work, or end your turn saying what you are waiting for. Never invent a result.
 Format responses in markdown suitable for a terminal (short lines, code fences).`;
 
 const SESSIONS_DIR = join(homedir(), '.local', 'share', 'lacli', 'sessions');
+const JOBS_DIR = join(homedir(), '.local', 'share', 'lacli', 'jobs');
+
+// Consecutive replies LaCLI will ask the model to finish or repeat by itself.
+const MAX_NUDGES = 2;
 
 // What a refusal says back to the model. Goose's DECLINED_RESPONSE exists
 // because a bare "denied" makes a model retry with a variation forever; opencode
@@ -116,6 +122,22 @@ export class App {
     this.awaitingApproval = false; // modal approval owns the keyboard
     this.queuedInputs = [];        // Enter while the LLM is running queues input
     this.transcriptLog = [];
+    // Background jobs (src/jobs.js). Their news waits in `notices` until the
+    // next model request; when idle, news starts a turn by itself.
+    JobManager.prune(JOBS_DIR);
+    this.jobs = new JobManager({
+      dir: join(JOBS_DIR, this.sessionId),
+      slotDir: metaMonitorSlots(),
+      quietMs: this.cfg.jobCheckinMinutes * 60_000,
+      onEnd: (job) => this.onJobEnd(job),
+      onQuiet: (job) => this.onJobQuiet(job),
+    });
+    this.notices = [];
+    this.goal = '';            // last message typed, quoted back with results
+    this.jobEpoch = 0;         // /clear and /resume leave older jobs behind
+    this.autoWakes = 0;        // turns started by jobs since the last message
+    this.wakePaused = false;   // Esc: nothing restarts until the user speaks
+    this.commandBusy = false;
     this.usage = { prompt: 0, completion: 0 };
     // Context window bookkeeping (src/context.js). `reported` is what the
     // server counted for the prompt it just saw; `reportedAt` is how long the
@@ -326,6 +348,7 @@ export class App {
         resolve(answer);
       };
       this.term._listener = (ev) => {
+        if (ev.key === 'ctrl-a') { this.acceptAll(); return done(true); }
         const ch = ev.key === 'char' ? ev.char : null;
         if (ch === 'y' || ch === 'Y') return done(true);
         if (ch === 'n' || ch === 'N') return done(false);
@@ -351,16 +374,29 @@ export class App {
 
   async stop() {
     this.abort?.abort();
+    // Jobs outlive LaCLI rather than losing hours of work. Say where they are,
+    // here and in the session, so a resumed agent can look at the log.
+    const left = this.jobs?.running() || [];
+    if (left.length) {
+      this.repairToolCalls();
+      for (const j of left) {
+        this.addNote(`[Automatic message from LaCLI] LaCLI was closed while job ${j.id} was still running (pid ${j.pid}, log ${j.log}): ${j.command}`);
+      }
+      this.saveSession();
+    }
     this.stopThemeWatch?.();
     this.term.exit();
     this.term.write(RESET);
     this.term.showCursor();
     this.term.write('\n');
+    for (const j of left) {
+      this.term.write(`job ${j.id} is still running (stop it with: kill -- -${j.pid})\n  ${j.command.split('\n')[0].slice(0, 100)}\n  log: ${j.log}\n`);
+    }
     process.exit(0);
   }
 
   placeholder() {
-    if (this.awaitingApproval) return 'waiting for approval — y a n or s';
+    if (this.awaitingApproval) return 'waiting for approval — y a n s or ctrl+a';
     // Provider/model live in the status line right below the prompt; keep
     // the placeholder short so it does not repeat them.
     return this.cfg.zen ? '' : 'ask anything — /help for commands';
@@ -385,6 +421,8 @@ export class App {
     if (mode !== 'guarded') approve = ` · ${mode}`;
     if (mode === 'yolo') approve = ' · yolo';
     if (this.policy.skippedTurn) approve += ' · skipping';
+    const nJobs = this.jobs?.running().length || 0;
+    if (nJobs) approve += ` · ${nJobs} job${nJobs > 1 ? 's' : ''} running`;
     const details = this.details ? ' · details' : '';
     const mouse = this.mouse ? '' : ' · select';
     this.renderer.setStatus(
@@ -395,6 +433,11 @@ export class App {
   // --- input handling ----------------------------------------------------------
 
   onKey(ev) {
+    // Ctrl+A accepts everything from here on. While a question is pending the
+    // modal listeners own the keyboard and handle the key themselves, because
+    // there it also has to answer the question.
+    if (ev.key === 'ctrl-a' && !this.awaitingApproval) { this.toggleAcceptAll(); return; }
+
     // During a y/N authorization the dedicated approval listener owns the
     // keyboard: no prompt editing, scrolling or shortcuts until y or n.
     if (this.awaitingApproval) return;
@@ -561,9 +604,15 @@ export class App {
       return;
     }
 
+    // A finished job may have started a turn in the meantime.
+    if (this.running) { this.queuedInputs.push(trimmed); return; }
+
     this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${trimmed}`]);
     this.transcriptLog.push({ role: 'user', text: trimmed });
     this.messages.push({ role: 'user', content: trimmed });
+    this.goal = trimmed;
+    this.autoWakes = 0;
+    this.wakePaused = false;
     this.refreshPrompt();
     await this.agentLoop();
   }
@@ -577,9 +626,128 @@ export class App {
       this.renderer.appendText(paint('err', `unknown command: /${name} — try /help`, this.palette));
       return;
     }
-    await cmd.run(args);
+    this.commandBusy = true; // /compact rewrites the messages: no wake-up now
+    try {
+      await cmd.run(args);
+    } finally {
+      this.commandBusy = false;
+    }
     this.updateStatus();
     this.saveSession();
+    this.wakeIfIdle();
+  }
+
+  // --- background jobs -----------------------------------------------------------
+
+  onJobEnd(job) {
+    const ok = job.code === 0 && !job.stopped && !job.error;
+    this.renderer.appendText(paint(ok ? 'accent2' : 'warn',
+      `  ● job ${job.id} ${this.jobs.describe(job)} · ${job.command.split('\n')[0].slice(0, 80)}`, this.palette));
+    this.updateStatus();
+    if (job.epoch !== this.jobEpoch) return; // started before /clear or /resume
+    // The user stopping a job is no reason to start talking.
+    this.notices.push({ job, wake: job.stopped !== 'user' });
+    this.wakeIfIdle();
+  }
+
+  /** Off unless "jobCheckins" is set (/jobs checkin on). */
+  onJobQuiet(job) {
+    if (!this.cfg.jobCheckins || job.epoch !== this.jobEpoch) return;
+    this.renderer.appendText(paint('dim',
+      `  ● job ${job.id} has printed nothing for ${formatDuration(Date.now() - job.lastOutput)} — asking the agent to check`, this.palette));
+    this.notices.push({ job, wake: true, quiet: true });
+    this.wakeIfIdle();
+  }
+
+  /** News the model has not seen: a job it already read about is not news. */
+  liveNotices() {
+    return (this.notices || []).filter((n) => (n.quiet ? !n.job.ended : !n.job.reported));
+  }
+
+  /** Start a turn because a job has news, unless something else is going on:
+   *  then the news goes out with the next request anyway. */
+  wakeIfIdle() {
+    if (this.running || this.commandBusy || this.awaitingApproval) return;
+    const news = this.liveNotices().filter((n) => n.wake);
+    if (!news.length) return;
+    if (this.wakePaused || this.autoWakes >= this.cfg.jobWakeLimit) {
+      if (news.every((n) => n.held)) return; // already said so
+      for (const n of news) n.held = true;
+      const why = this.wakePaused ? 'you interrupted the agent'
+        : `${this.autoWakes} automatic turns since your last message`;
+      this.renderer.appendText(paint('dim', `  (not resuming by itself: ${why}. The result goes with your next message)`, this.palette));
+      return;
+    }
+    this.autoWakes += 1;
+    this.agentLoop();
+  }
+
+  /** Hand the waiting news to the model, just before a request. */
+  deliverNotices() {
+    const live = this.liveNotices();
+    this.notices = [];
+    for (const { job, quiet } of live) {
+      const text = [
+        '[Automatic message from LaCLI, not typed by the user]',
+        quiet
+          ? `Job ${job.id} is still running but has printed nothing for ${formatDuration(Date.now() - job.lastOutput)}. Check whether it is stuck; if it is fine, just say so and end your turn.`
+          : `Job ${job.id} ${this.jobs.describe(job)}.`,
+        `Command: ${job.command}`,
+        job.goal ? `It was started while working on this request: ${job.goal.slice(0, 500)}` : null,
+        `Log: ${job.log}`,
+        `--- last output ---\n${lastLines(job.log, 40) || '(none)'}\n--- end of output ---`,
+        quiet ? null : 'Use this result to continue the task.',
+      ].filter(Boolean).join('\n');
+      if (!quiet) job.reported = true;
+      this.addNote(text);
+      this.transcriptLog.push({ role: 'job', text });
+    }
+  }
+
+  /** Add text for the model where every chat template accepts it: several
+   *  servers refuse two user messages in a row, or a user message right after
+   *  a tool result, so there it joins the last message. */
+  addNote(text) {
+    const last = this.messages[this.messages.length - 1];
+    if ((last?.role === 'user' || last?.role === 'tool') && typeof last.content === 'string') {
+      last.content += `\n\n${text}`;
+    } else {
+      this.messages.push({ role: 'user', content: text });
+    }
+  }
+
+  async cmdJobs(args) {
+    const p = this.palette;
+    const [sub, value] = (args || '').trim().toLowerCase().split(/\s+/);
+    if (sub === 'kill') {
+      const job = this.jobs.get(value);
+      if (!job || job.ended) {
+        this.renderer.appendText(paint('err', `  no running job ${value || ''} — /jobs shows the list`, p));
+        return;
+      }
+      await this.jobs.kill(job, 'user');
+      return;
+    }
+    if (sub === 'checkin') {
+      if (value !== 'on' && value !== 'off') {
+        this.renderer.appendText(paint('err', '  usage: /jobs checkin on|off', p));
+        return;
+      }
+      this.cfg.setJobCheckins(value === 'on');
+    } else if (sub) {
+      this.renderer.appendText(paint('err', '  usage: /jobs [kill <n> | checkin on|off]', p));
+      return;
+    }
+    const lines = [paint('fg', 'background jobs', p, { bold: true })];
+    for (const j of this.jobs.list()) {
+      lines.push(`  ${paint(j.ended ? 'dim' : 'accent', String(j.id).padStart(2), p)} ${paint('dim', `${this.jobs.describe(j)} · ${j.command.split('\n')[0].slice(0, 80)}`, p)}`);
+      lines.push(paint('dim', `     ${j.log}`, p));
+    }
+    if (!this.jobs.list().length) lines.push(paint('dim', '  none', p));
+    lines.push(paint('dim', this.cfg.jobCheckins
+      ? `  check-in on: the agent looks at a job silent for ${this.cfg.jobCheckinMinutes} min (/jobs checkin off)`
+      : '  check-in off: /jobs checkin on has the agent look at jobs that go silent', p));
+    this.renderer.append(lines);
   }
 
   // --- agent loop ----------------------------------------------------------------
@@ -590,12 +758,23 @@ export class App {
     this.policy.resetTurn(); // a fresh message starts with nothing skipped
     this.renderer.setBusy(true, 'thinking');
 
-    const maxIterations = 24;
+    this.nudges = 0;
+    this.retries = 0;
+
+    const maxSteps = this.cfg.maxSteps || 24;
     try {
-      for (let i = 0; i < maxIterations; i++) {
-        const result = await this.turn();
-        if (result === 'done') break;
-        if (result === 'interrupted') break;
+      let result = 'continue';
+      for (let i = 0; i < maxSteps && result === 'continue'; i++) {
+        this.deliverNotices();
+        result = await this.turn();
+        // A job ended while the model was writing its goodbye.
+        if (result === 'done' && this.liveNotices().some((n) => n.wake)) result = 'continue';
+      }
+      if (result === 'interrupted') this.wakePaused = true;
+      if (result === 'continue') {
+        this.renderer.endStream();
+        this.renderer.appendText(paint('warn',
+          `  ■ paused after ${maxSteps} steps, the task may not be finished — type "continue" to go on ("maxSteps" in the config sets the limit)`, this.palette));
       }
     } catch (err) {
       this.handleError(err);
@@ -612,6 +791,8 @@ export class App {
       if (this.queuedInputs.length) {
         const next = this.queuedInputs.shift();
         setImmediate(() => { this.onSubmit(next); });
+      } else {
+        setImmediate(() => { this.wakeIfIdle(); });
       }
     }
   }
@@ -620,7 +801,8 @@ export class App {
    *  assistant tool_call with no tool results, which breaks the next
    *  request. Synthesize error results so the conversation stays valid. */
   repairToolCalls() {
-    const last = this.messages[this.messages.length - 1];
+    // Some results may already be in: look past them for the call.
+    const last = this.messages.findLast((m) => m.role !== 'tool');
     if (last?.role !== 'assistant' || !last.tool_calls?.length) return;
     const answered = new Set(
       this.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id),
@@ -656,6 +838,7 @@ export class App {
     let textBuf = '';
     let toolCalls = [];
     let streamed = false;
+    let stop = null;
 
     try {
       for await (const ev of chatStream(this.cfg, {
@@ -671,6 +854,8 @@ export class App {
           toolCalls.push(...ev.tool_calls);
         } else if (ev.type === 'tool_call') {
           toolCalls.push(ev.tool_call);
+        } else if (ev.type === 'stop') {
+          stop = ev.reason;
         } else if (ev.type === 'usage') {
           this.usage.prompt += ev.usage.prompt_tokens || 0;
           this.usage.completion += ev.usage.completion_tokens || 0;
@@ -687,6 +872,12 @@ export class App {
         this.renderer.endStream(); // commit partial text before the note
         this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
         return 'interrupted';
+      }
+      if (err.retryable && this.retries < MAX_NUDGES) {
+        this.retries += 1;
+        this.renderer.endStream();
+        this.renderer.appendText(paint('warn', `  ↻ ${err.message} — trying again (${this.retries}/${MAX_NUDGES})`, this.palette));
+        return this.turn(attempt);
       }
       // The other failure an over-long transcript causes: the server said no to
       // the size of it. Believe the number in its message, shrink, send once.
@@ -711,6 +902,34 @@ export class App {
 
     this.renderer.endStream();
     streamed = false;
+
+    this.retries = 0;
+
+    // A reply cut off by the output limit, or an empty one, is not the end of
+    // the task: ask for the rest instead of stopping without a word.
+    const truncated = TRUNCATED.has(stop);
+    const isJson = (s) => { try { JSON.parse(s || '{}'); return true; } catch { return false; } };
+    const cutCall = truncated && toolCalls.some((tc) => !isJson(tc.function.arguments));
+    if (cutCall) toolCalls = []; // half a command must never run
+    if (!toolCalls.length && (truncated || !textBuf.trim())) {
+      if (textBuf.trim() || cutCall) {
+        this.messages.push({ role: 'assistant', content: textBuf || '(tool call cut off)' });
+      }
+      if (textBuf.trim()) this.transcriptLog.push({ role: 'assistant', text: textBuf });
+      const what = truncated ? 'the reply was cut off by the output limit' : 'the model sent an empty reply';
+      if (this.nudges >= MAX_NUDGES) {
+        this.renderer.appendText(paint('warn', `  ■ stopped: ${what} ${MAX_NUDGES + 1} times in a row`, this.palette));
+        return 'done';
+      }
+      this.nudges += 1;
+      this.renderer.appendText(paint('dim', `  ↻ ${what} — asking for the rest`, this.palette));
+      this.addNote(`[Automatic message from LaCLI, not typed by the user] ${
+        cutCall ? 'Your tool call was cut off by the output limit and was not run. Send it again in smaller parts.'
+          : truncated ? 'Your reply was cut off by the output limit. Continue exactly where it stopped.'
+            : 'Your last reply was empty. Continue the task, or say briefly that it is finished.'}`);
+      return 'continue';
+    }
+    this.nudges = 0;
 
     const assistantMsg = { role: 'assistant', content: textBuf || null };
     if (toolCalls.length) assistantMsg.tool_calls = toolCalls;
@@ -769,7 +988,10 @@ export class App {
       }
 
       const waived = this.policy.lastWaived;
-      const output = await runTool(name, tc.function.arguments, { cwd: this.cwd });
+      const output = await runTool(name, tc.function.arguments, {
+        cwd: this.cwd, jobs: this.jobs, signal: this.abort?.signal, goal: this.goal, epoch: this.jobEpoch,
+      });
+      this.updateStatus();
       const shown = output.length > 600 ? output.slice(0, 600) + '\n…' : output;
       const lines = toolOutputLines(output, this.palette);
       if (waived) {
@@ -782,6 +1004,11 @@ export class App {
       );
       this.transcriptLog.push({ role: 'tool', text: `${summary}\n${shown}` });
       this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output });
+      // Esc during a tool stops here; repairToolCalls answers the other calls.
+      if (this.abort?.signal.aborted) {
+        this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
+        return 'interrupted';
+      }
     }
     return 'continue';
   }
@@ -791,9 +1018,12 @@ export class App {
       case 'read': return `read ${args.path}`;
       case 'write': return `write ${args.path} (${(args.content || '').length} chars)`;
       case 'edit': return `edit ${args.path}`;
-      case 'bash': return `bash: ${args.command}`;
+      case 'bash': return `bash${args.background ? ' (background)' : ''}: ${args.command}`;
       case 'glob': return `glob ${args.pattern}`;
       case 'grep': return `grep /${args.pattern}/`;
+      case 'job_output': return `job output ${args.job ?? ''}`.trim();
+      case 'job_wait': return `job wait ${args.job}`;
+      case 'job_kill': return `job kill ${args.job}`;
       case 'mcp_servers': return 'mcp servers';
       case 'mcp_tools': return `mcp tools ${args.server || ''}`.trim();
       case 'mcp_call': return `mcp ${args.server || ''}.${args.tool || ''}`;
@@ -841,6 +1071,8 @@ export class App {
       line.push(paint('dim', '  (nothing remembered: this command cannot be summarised as a pattern)', p));
     }
 
+    line.push(paint('dim', '  ctrl+a → accept this and everything after it', p));
+
     this.awaitingApproval = true;
     this.refreshPrompt();
     this.renderer.setBusy(true, 'asking');
@@ -856,6 +1088,8 @@ export class App {
         resolveConfirm(yes);
       };
       this.term._listener = (ev) => {
+        // Yes to this call and to every one after it.
+        if (ev.key === 'ctrl-a') { this.acceptAll(); return done(true); }
         const ch = ev.key === 'char' ? ev.char : null;
         if (ch === 'y' || ch === 'Y') return done(true);
         if (ch === 'a' || ch === 'A') {
@@ -935,6 +1169,7 @@ export class App {
       ['pgup / pgdn · wheel', 'scroll transcript'], ['ctrl+g', 'jump to bottom'],
       ['ctrl+y', 'copy last answer'], ['ctrl+p', 'toggle mouse (text select)'],
       ['ctrl+t', 'roll up / expand tool details'],
+      ['ctrl+a', 'accept everything this session / back'],
       ['enter (while running)', 'queue the line for the next turn'],
       ['ctrl+u / ctrl+k', 'cut line'], ['ctrl+l', 'redraw'], ['esc', 'interrupt run'],
       ['ctrl+c (×2) / ctrl+d', 'quit (empty line)'], ['ctrl+z', 'suspend'],
@@ -1055,7 +1290,15 @@ export class App {
     this.updateStatus();
   }
 
+  /** The conversation changed: jobs of the old one no longer wake the agent. */
+  leaveJobsBehind() {
+    this.jobEpoch = (this.jobEpoch || 0) + 1;
+    this.notices = [];
+    this.goal = '';
+  }
+
   cmdClear() {
+    this.leaveJobsBehind();
     this.messages = [];
     this.transcriptLog = [];
     this.resetContextCounters(); // an empty transcript is not a 128k prompt
@@ -1340,6 +1583,31 @@ export class App {
     }
   }
 
+  /** Accept every tool call from now on, risk floor included. Session only:
+   *  the config keeps its mode, so one keystroke never disarms later runs. */
+  acceptAll() {
+    if (this.policy.mode.name === 'yolo') return;
+    this.modeBeforeAcceptAll = this.policy.mode.name;
+    this.policy.setMode('yolo');
+    this.policy.skippedTurn = false;
+    this.renderer.appendText(paint('err',
+      '  accept everything ON (mode: yolo, this session) — nothing asks again; ctrl+a turns it off', this.palette));
+    this.updateStatus();
+    this.refreshPrompt();
+  }
+
+  /** Ctrl+A outside a question: accept everything, or return to the mode that
+   *  was active before. */
+  toggleAcceptAll() {
+    if (this.policy.mode.name !== 'yolo') { this.acceptAll(); return; }
+    this.policy.setMode(this.modeBeforeAcceptAll || 'guarded');
+    this.modeBeforeAcceptAll = null;
+    this.renderer.appendText(paint('dim',
+      `  accept everything off (mode: ${this.policy.mode.name})`, this.palette));
+    this.updateStatus();
+    this.refreshPrompt();
+  }
+
   /** /approve stays as the fast toggle it always was: guarded <-> auto. */
   cmdApprove() {
     const on = !(this.policy.mode.name === 'auto' || this.policy.mode.name === 'yolo');
@@ -1543,6 +1811,7 @@ export class App {
 
   /** Apply a session loaded from any supported agent/cache. */
   applySession(candidate, data) {
+    this.leaveJobsBehind();
     this.messages = data.messages || [];
     this.transcriptLog = data.transcript?.length
       ? data.transcript

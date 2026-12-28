@@ -1,3 +1,43 @@
+lacli (0.2.9) unstable; urgency=medium
+
+  * Background jobs that wake the agent. bash takes background:true, and a
+    command that outlasts its timeout now continues as a numbered job instead
+    of being killed. When a job ends, its result starts a new turn (or joins
+    the running one), so "continue" is no longer needed. Processes left behind
+    by "command &" are followed the same way.
+  * New tools job_output, job_wait, job_kill; new command /jobs; the status
+    line counts running jobs. MetaMonitor shows them when it is installed.
+  * Optional check-in on jobs that go silent, off by default: /jobs checkin on
+    or "jobCheckins": true, after "jobCheckinMinutes" (5).
+  * No more silent stops: truncated or empty replies are followed up, a
+    stalled model connection is retried, and the step limit ("maxSteps") is
+    announced. Esc now also stops a running foreground command.
+  * Shell commands run in their own session, without a terminal: sudo can no
+    longer ask for a password from inside LaCLI.
+
+ -- Yann Chemin <yann.chemin@example.com>  Mon, 28 Dec 2026 18:59:27 +0100
+
+lacli (0.2.8) unstable; urgency=medium
+
+  * Ctrl+A now really accepts everything. It reaches a pending approval (the
+    prompt used to swallow the key) and answers it with yes, and it stops
+    every later prompt, mutating shell commands and the risk floor included.
+    It lasts for the session only; pressing it again restores the previous
+    mode. /approve still toggles guarded and auto.
+
+ -- Yann Chemin <yann.chemin@example.com>  Mon, 28 Dec 2026 18:50:21 +0100
+
+lacli (0.2.7) unstable; urgency=medium
+
+  * Ctrl+A now toggles auto-approve ("Always" mode) as a global shortcut,
+    matching the "a" answer in the approval prompt. It works anywhere —
+    including while a y/N decision is pending, when the keyboard used to
+    be owned by the modal prompt. The prompt's home position stays
+    reachable via Home and the usual ESC sequences. /approve's help text
+    mentions Ctrl+A.
+
+ -- Yann Chemin <yann.chemin@example.com>  Tue, 27 Dec 2026 09:22:30 +0000
+
 lacli (0.2.6) unstable; urgency=medium
 
   * Approval modes replace the single auto-approve boolean. Five postures —

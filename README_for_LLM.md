@@ -148,7 +148,8 @@ feeds `t._dispatch` directly — no pty needed).
 
 - User config: `~/.config/lacli/config.json` (JSON: `provider`, `model`,
   `theme`, `zen`, `mode`, `permissions`, `autoApprove` (legacy → `auto`),
-  `autoResume`, `details`, `autoCompact`, `compactAt`, `contextWindow`,
+  `maxSteps`, `stallSeconds`, `jobWakeLimit`, `jobCheckins`,
+  `jobCheckinMinutes`, `autoResume`, `details`, `autoCompact`, `compactAt`, `contextWindow`,
   `providers`). Env overrides: `LACLI_*` (see `config.js`); `LACLI_DETAILS=1`
   starts with tool output expanded, `LACLI_MODE` picks an approval mode and
   `LACLI_CONTEXT_WINDOW` forces a window size. Remembered approvals live in
@@ -163,8 +164,27 @@ feeds `t._dispatch` directly — no pty needed).
   (`isReadOnlyBash` in `src/approval.js`, which still decides the `guarded`
   default), then the mode's own default. No rule matches ⇒ `ask` (goose's
   fail-closed). `cmdApprove` and `cmdMode` both go through `setMode` so the
-  status line and config never disagree. A rule denying a whole tool makes
+  status line and config never disagree. Ctrl+A (`acceptAll` /
+  `toggleAcceptAll`) is the exception: it sets `yolo` on the policy only, never
+  in the config. Modals replace `term._listener`, so `onKey` does not run while
+  one is open; each modal handles `ctrl-a` itself. A rule denying a whole tool makes
   `visibleTools()` hide it from the request.
+- Background jobs (`src/jobs.js` + `App.onJobEnd/wakeIfIdle/deliverNotices`):
+  every `bash` call is a `JobManager` job in its own process group, logging to
+  `~/.local/share/lacli/jobs/<session>/job-N.log`. It gets a number only when it
+  goes to the background. `onEnd` queues a notice; `wakeIfIdle` starts
+  `agentLoop` when nothing else runs, and `deliverNotices` adds the text before
+  the next request through `addNote`, which never creates a role order that
+  strict chat templates refuse. `job.reported` stops the same result from being
+  told twice, `jobEpoch` cuts off jobs from before `/clear` or `/resume`,
+  `wakePaused` (Esc) and `jobWakeLimit` hold wake-ups back.
+- **Job check-in: built but disabled.** `App.onJobQuiet` wakes the agent once
+  for a job that has printed nothing for `jobCheckinMinutes`. Enable it with
+  `/jobs checkin on`, `"jobCheckins": true` or `LACLI_JOB_CHECKINS=1` when jobs
+  hang without anyone noticing.
+- Endings: `chatStream` yields `{type:'stop', reason}` and throws a `retryable`
+  `LLMError` after `cfg.stallMs` of silence; `turn()` follows up truncated or
+  empty replies at most `MAX_NUDGES` times in a row.
 - Context window (`src/context.js` + `App.refreshWindow/learnWindow/
   contextUsed/autoCompactDue/compact/tailStart`): `turn()` compacts *before*
   sending when `contextUsed() >= window * cfg.compactAt`, records the

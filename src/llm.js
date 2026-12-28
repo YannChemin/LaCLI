@@ -4,20 +4,22 @@
 // ---------------------------------------------------------------------------
 
 export class LLMError extends Error {
-  constructor(message, { status, body } = {}) {
+  constructor(message, { status, body, retryable = false } = {}) {
     super(message);
     this.status = status;
     this.body = body;
+    this.retryable = retryable; // the connection failed, not the request
   }
 }
 
-async function* sseLines(res) {
+async function* sseLines(res, onData) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    onData?.();
     buffer += decoder.decode(value, { stream: true });
     let idx;
     while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -38,7 +40,7 @@ async function readError(res) {
 
 // --- OpenAI-compatible ------------------------------------------------------
 
-async function* streamOpenAI(cfg, { messages, tools, signal }) {
+async function* streamOpenAI(cfg, { messages, tools, signal, onData }) {
   const def = cfg.providerDef;
   const body = {
     model: cfg.modelId,
@@ -70,13 +72,15 @@ async function* streamOpenAI(cfg, { messages, tools, signal }) {
   // Accumulators for tool-call assembly across deltas.
   const toolCalls = new Map(); // index -> {id,name,args}
   let usage = null;
+  let stop = null;
 
-  for await (const data of sseLines(res)) {
+  for await (const data of sseLines(res, onData)) {
     if (data === '[DONE]') break;
     let json;
     try { json = JSON.parse(data); } catch { continue; }
     if (json.error) throw new LLMError(json.error.message || 'provider error');
     if (json.usage) usage = json.usage;
+    if (json.choices?.[0]?.finish_reason) stop = json.choices[0].finish_reason;
     const delta = json.choices?.[0]?.delta;
     if (!delta) continue;
     if (typeof delta.content === 'string' && delta.content.length) {
@@ -102,11 +106,12 @@ async function* streamOpenAI(cfg, { messages, tools, signal }) {
     };
   }
   if (usage) yield { type: 'usage', usage };
+  if (stop) yield { type: 'stop', reason: stop };
 }
 
 // --- Anthropic --------------------------------------------------------------
 
-async function* streamAnthropic(cfg, { messages, tools, signal }) {
+async function* streamAnthropic(cfg, { messages, tools, signal, onData }) {
   const def = cfg.providerDef;
   const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
   const rest = messages.filter((m) => m.role !== 'system');
@@ -158,7 +163,7 @@ async function* streamAnthropic(cfg, { messages, tools, signal }) {
   }
 
   let currentTool = null;
-  for await (const data of sseLines(res)) {
+  for await (const data of sseLines(res, onData)) {
     if (!data) continue;
     let json;
     try { json = JSON.parse(data); } catch { continue; }
@@ -190,24 +195,54 @@ async function* streamAnthropic(cfg, { messages, tools, signal }) {
         },
       };
       currentTool = null;
-    } else if (json.type === 'message_delta' && json.usage) {
-      yield { type: 'usage', usage: { output_tokens: json.usage.output_tokens } };
+    } else if (json.type === 'message_delta') {
+      if (json.usage) yield { type: 'usage', usage: { output_tokens: json.usage.output_tokens } };
+      if (json.delta?.stop_reason) yield { type: 'stop', reason: json.delta.stop_reason };
     }
   }
 }
 
 // --- Public API ---------------------------------------------------------------
 
+/** Stop reasons that mean the output limit cut the reply short. */
+export const TRUNCATED = new Set(['length', 'max_tokens']);
+
+/** Failures of a connection that was working: worth sending again. A refused
+ *  connection is not one of them, nobody is listening there. */
+const DROPPED = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'ECONNRESET']);
+
 /**
- * Stream one completion. Yields {type:'text'|'tool_calls'|'tool_call'|'usage'}.
- * Returns nothing; collect tool_calls from the yielded events.
+ * Stream one completion. Yields {type:'text'|'tool_calls'|'tool_call'|'usage'|'stop'}.
+ * Returns nothing; collect tool_calls from the yielded events. A server that
+ * goes silent for cfg.stallMs is given up on, with a retryable error.
  */
 export async function* chatStream(cfg, { messages, tools, signal }) {
-  const kind = cfg.providerDef.kind;
-  if (kind === 'anthropic') {
-    yield* streamAnthropic(cfg, { messages, tools, signal });
-  } else {
-    yield* streamOpenAI(cfg, { messages, tools, signal });
+  const stream = cfg.providerDef.kind === 'anthropic' ? streamAnthropic : streamOpenAI;
+  const stallMs = cfg.stallMs || 290_000;
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort(signal.reason);
+  if (signal?.aborted) onAbort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let stalled = false;
+  let timer = null;
+  const onData = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { stalled = true; ctrl.abort(); }, stallMs);
+  };
+  onData();
+  try {
+    yield* stream(cfg, { messages, tools, signal: ctrl.signal, onData });
+  } catch (err) {
+    if (stalled && !signal?.aborted) {
+      throw new LLMError(`no answer from the model for ${Math.round(stallMs / 1000)}s`, { retryable: true });
+    }
+    if (DROPPED.has(err.cause?.code)) {
+      throw new LLMError(`connection to the model lost (${err.cause.code})`, { retryable: true });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 

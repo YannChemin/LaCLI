@@ -122,7 +122,8 @@ export class Terminal {
       case '\x10': return 'ctrl-p';
       case '\x14': return 'ctrl-t';
       case '\x19': return 'ctrl-y';
-      case '\x01': return 'home';
+      // Ctrl+A is a global shortcut (accept everything), not readline-home.
+      case '\x01': return 'ctrl-a';
       case '\x05': return 'end';
       case '\x02': return 'word-left';
       case '\x06': return 'word-right';
