@@ -30,7 +30,11 @@ That's the whole interface.
   your draft and never touch the running LLM. `enter` queues the line (it is
   sent right after the current turn), `esc` / `ctrl+c` interrupt. While an
   approval is waiting, entry is temporarily disabled until the question is
-  answered (`y` `a` `n` `s`); the pending draft is restored afterwards.
+  answered (`y` `a` `f` `n` `s` or `ctrl+a`); the pending draft is restored
+  afterwards.
+- **Background jobs** — slow commands keep running while the agent works or
+  rests, and their result wakes it up, so you do not have to type "continue".
+  See [Background jobs](#background-jobs).
 - **Rolled-up details** — tool output is collapsed to one dim hint line
   (`└ N lines rolled up`) so file dumps never flood the screen or push the
   prompt away. Toggle with `/details` or `ctrl+t`, expand just the last call
@@ -59,8 +63,8 @@ That's the whole interface.
 - **Auto-compact** — LaCLI keeps a running idea of how full the model's context
   window is (from what the server reports, the model table, or your config) and,
   once the conversation passes half of it, summarizes the old turns into one
-  digest *before* sending the next request, so a long session dies on a wall of
-  your own transcript instead of on `HTTP 400`. `/context` shows the numbers,
+  digest *before* sending the next request, so a long session shrinks into a
+  summary instead of failing with `HTTP 400`. `/context` shows the numbers,
   `/compact on|off` and `autoCompact` in config set the habit.
 - **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
   endpoint; switch at any time with `/provider`.
@@ -86,7 +90,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.2.9_all.deb
+sudo dpkg -i dist/lacli_0.2.10_all.deb
 lacli
 ```
 
@@ -131,7 +135,8 @@ startup.
 | `/save` | save transcript to a file |
 | `/mode [plan\|ask\|guarded\|auto\|yolo]` | show or set the approval mode |
 | `/permissions [clear]` | show the rules and remembered grants, or drop them |
-| `/approve` | toggle auto-approve of tool actions (shorthand for `/mode auto`) |
+| `/writes [add\|remove <folder>]` | show, open or close folders for editing |
+| `/approve` | switch between `guarded` and `auto` |
 | `/copy` | copy the last answer to the clipboard |
 | `/mouse [on\|off]` | toggle mouse capture (off = native text selection) |
 | `/details [on\|off\|last]` | roll up / expand tool output details |
@@ -158,7 +163,7 @@ is one LaCLI does not know, so it goes to the model as a question.
 | `ctrl+p` | mouse capture off (select text with the mouse) / back on |
 | `ctrl+t` | roll up / expand tool output details |
 | `enter` (while running) | queue the line; it runs after the current turn (Esc still interrupts) |
-| `y` `a` `n` `s` (while an approval waits) | run once · always remember · decline · skip the rest of this answer |
+| `y` `a` `f` `n` `s` (while an approval waits) | run once · always remember · open the folder for writing · decline · skip the rest of this answer |
 | `ctrl+a` | accept everything for this session (also answers a waiting approval); again to go back |
 | `ctrl+l` | redraw |
 | `esc` | interrupt |
@@ -197,6 +202,7 @@ keeps working as `auto`).
 |---|---|
 | `y` | run this one |
 | `a` | run it, and remember the pattern shown so its family never asks again |
+| `f` | run it, and open its folder for writing, which counts in `guarded` mode |
 | `n` | decline this one |
 | `s` | decline this one and the rest of this answer (the turn keeps going) |
 | `ctrl+a` | run it, and accept everything after it |
@@ -214,6 +220,12 @@ learn from them. Neither does a command LaCLI cannot summarise (one with
 
 `a` on a write remembers that one file, not the write tool. `a` on a read or a
 search remembers the folder.
+
+At startup LaCLI also asks once whether the launch folder is open for writing.
+`/writes` shows the open folders and changes them later; `"writes": ["~/src"]`
+in the config does the same for good. Open folders may lie outside the launch
+folder; every other place outside it is refused to `write` and `edit`. In
+`guarded` mode edits in open folders do not ask; `ask` mode still confirms each one.
 
 ### Rules
 
@@ -394,6 +406,32 @@ package):
 
 Custom providers appear in `/provider` and `/model` like built-ins.
 
+### Settings
+
+Everything in `~/.config/lacli/config.json` is optional:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `provider`, `model` | Ollama | what to talk to; saved by `/provider` and `/model` |
+| `providers` | — | your own endpoints, as above |
+| `mcpServers` | — | extra MCP tool servers |
+| `mode` | `guarded` | approval mode; `$LACLI_MODE` wins |
+| `permissions` | — | approval rules, see [Rules](#rules) |
+| `writes` | — | folders open for editing, also outside the launch folder |
+| `zen` | `false` | hide the status line |
+| `details` | `false` | start with tool output expanded; also `LACLI_DETAILS=1` |
+| `autoResume` | `false` | continue the latest session at startup |
+| `autoCompact` | `true` | summarize old turns by itself |
+| `compactAt` | `0.5` | how full the window may get first |
+| `contextWindow` | from the model | window size in tokens; also `$LACLI_CONTEXT_WINDOW` |
+| `maxSteps` | `24` | model requests per message before LaCLI pauses and says so |
+| `stallSeconds` | `290` | silence from the server before a retry; more than 300 has no effect |
+| `jobWakeLimit` | `10` | turns that jobs may start between two of your messages |
+| `jobCheckins` | `false` | look at jobs that go silent; `$LACLI_JOB_CHECKINS` wins |
+| `jobCheckinMinutes` | `5` | how long a job may be silent first |
+
+The theme is not stored: use `/theme`, `--theme` or `$LACLI_THEME`.
+
 ### Running mistral-large-latest from a network server
 
 To use `mistral-large-latest` served from a machine on your network
@@ -444,7 +482,10 @@ bin/lacli.js      entry point
 src/theme.js      GNOME theme detection + live monitoring
 src/config.js     providers, config persistence, model discovery
 src/llm.js        streaming chat (OpenAI-compatible + Anthropic)
-src/tools.js      agent tools (read/write/edit/bash/glob/grep)
+src/tools.js      agent tools (read/write/edit/bash/glob/grep, job_*, mcp_*)
+src/jobs.js       shell processes, background jobs, MetaMonitor slots
+src/mcp.js        MCP tool servers
+src/resume.js     finding sessions of other agents
 src/approval.js   read-only command classifier (what counts as harmless bash)
 src/policy.js     approval modes, rules, grants, risk floor
 src/context.js    context accounting (token estimate, window table, overflow errors)
@@ -461,7 +502,7 @@ test/             unit tests + pty smoke tests
 ## Tests
 
 ```sh
-node test/core.test.js   # unit tests
+npm test                 # unit tests
 python3 test/smoke.py    # end-to-end pty tests
 ```
 

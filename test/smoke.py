@@ -17,7 +17,8 @@ XDG_ROOT = tempfile.mkdtemp(prefix="lacli-smoke-")
 CFG_DIR = os.path.join(XDG_ROOT, "lacli")
 os.makedirs(CFG_DIR)
 with open(os.path.join(CFG_DIR, "config.json"), "w") as _f:
-    json.dump({"provider": "custom", "model": "test-model"}, _f)
+    # An open launch folder: otherwise the startup question eats the first keys.
+    json.dump({"provider": "custom", "model": "test-model", "writes": [ROOT]}, _f)
 
 
 def strip_ansi(text):

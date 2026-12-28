@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1698,4 +1699,35 @@ test('regression: Ctrl+A answers a pending approval, flagged or not', async () =
   term._dispatch('\x01');
   assert.equal(await question, true, 'yes/no questions are accepted too');
   assert.equal(app.policy.mode.name, 'yolo');
+});
+
+test('regression: "writes" in config.json opens folders outside the launch folder', () => {
+  const home = mkdtempSync(join(tmpdir(), 'lacli-writes-'));
+  for (const d of ['lacli', 'launch', 'open', 'openly']) mkdirSync(join(home, d));
+  writeFileSync(join(home, 'lacli', 'config.json'), JSON.stringify({ mode: 'guarded', writes: ['~/open'] }));
+  // A fresh process, because the config path is fixed when the module loads.
+  const script = `
+    const { App } = await import(${JSON.stringify(new URL('../src/app.js', import.meta.url).href)});
+    const { runTool } = await import(${JSON.stringify(new URL('../src/tools.js', import.meta.url).href)});
+    const app = new App({ interactive: true });
+    const out = [];
+    for (const path of ['../open/a.txt', '../openly/a.txt', '../open/../b.txt']) {
+      const { effect } = app.policy.decide('write', { path });
+      const res = await runTool('write', JSON.stringify({ path, content: 'x' }), { cwd: app.cwd, writeFolders: app.policy.folders() });
+      out.push([effect, res.startsWith('Error') ? 'refused' : 'written']);
+    }
+    app.policy.setMode('ask');
+    out.push(app.policy.decide('write', { path: '../open/a.txt' }).effect);
+    app.policy.setMode('plan');
+    out.push(app.policy.decide('write', { path: '../open/a.txt' }).effect);
+    console.log(JSON.stringify(out));
+    process.exit(0);`;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: join(home, 'launch'), encoding: 'utf8',
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, LACLI_MODE: '' },
+  });
+  assert.deepEqual(JSON.parse(out.trim().split('\n').pop()), [
+    ['allow', 'written'], ['ask', 'refused'], ['ask', 'refused'], 'ask', 'deny',
+  ]);
+  assert.equal(readFileSync(join(home, 'open', 'a.txt'), 'utf8'), 'x');
 });

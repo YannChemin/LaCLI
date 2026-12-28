@@ -157,7 +157,7 @@ export class App {
      * the question neither aider nor opencode asks, because both assume the
      * checkout you launched them in is yours to edit. `writePrompted` keeps it
      * to one offer per session. */
-    this.configWriteFolders = parseWriteFolders(this.cfg?.writes);
+    this.configWriteFolders = parseWriteFolders(this.cfg.writeFolders);
     this.writePrompted = false;
     this.policy = new Policy({
       mode: opts.mode || this.cfg.mode,
@@ -990,6 +990,7 @@ export class App {
       const waived = this.policy.lastWaived;
       const output = await runTool(name, tc.function.arguments, {
         cwd: this.cwd, jobs: this.jobs, signal: this.abort?.signal, goal: this.goal, epoch: this.jobEpoch,
+        writeFolders: this.policy.folders(),
       });
       this.updateStatus();
       const shown = output.length > 600 ? output.slice(0, 600) + '\n…' : output;

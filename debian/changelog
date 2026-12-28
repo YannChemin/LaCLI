@@ -1,3 +1,14 @@
+lacli (0.2.10) unstable; urgency=medium
+
+  * "writes" in config.json works: folders listed there are open for writing.
+    The setting was read under the wrong name and ignored.
+  * Open folders outside the launch folder really accept edits, from the
+    config and from /writes: both the policy and the write/edit tools used to
+    refuse them.
+  * Documentation: settings table, /writes, the "f" approval key.
+
+ -- Yann Chemin <yann.chemin@example.com>  Mon, 28 Dec 2026 19:13:15 +0100
+
 lacli (0.2.9) unstable; urgency=medium
 
   * Background jobs that wake the agent. bash takes background:true, and a

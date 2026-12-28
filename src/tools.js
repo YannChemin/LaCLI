@@ -15,6 +15,14 @@ function truncate(s, max = MAX_OUTPUT) {
   return s.slice(0, max) + `\n… [truncated, ${s.length - max} chars omitted]`;
 }
 
+const OUTSIDE = 'Error: path escapes the working directory, and its folder is not open for writing (the user can open it with /writes add <folder>)';
+
+/** Files may be changed in the launch folder and in folders the user opened. */
+function writable(path, ctx) {
+  return withinCwd(path, ctx.cwd)
+    || (ctx.writeFolders || []).some((dir) => pathIsInsideDir(dir, path, ctx.cwd));
+}
+
 const WILL_TELL = 'You will get a message when it ends, so do not poll: do other useful work, or end your turn.';
 
 // The app passes its own manager; a bare runTool() call gets a private one.
@@ -79,7 +87,7 @@ const tools = {
       required: ['path', 'content'],
     },
     async run(args, ctx) {
-      if (!withinCwd(args.path, ctx.cwd)) return 'Error: path escapes the working directory';
+      if (!writable(args.path, ctx)) return OUTSIDE;
       const p = resolve(ctx.cwd, args.path);
       mkdirSync(dirname(p), { recursive: true });
       writeFileSync(p, args.content, 'utf8');
@@ -100,7 +108,7 @@ const tools = {
       required: ['path', 'old_string', 'new_string'],
     },
     async run(args, ctx) {
-      if (!withinCwd(args.path, ctx.cwd)) return 'Error: path escapes the working directory';
+      if (!writable(args.path, ctx)) return OUTSIDE;
       const p = resolve(ctx.cwd, args.path);
       if (!existsSync(p)) return `Error: no such file: ${args.path}`;
       const content = readFileSync(p, 'utf8');

@@ -9,7 +9,7 @@ that are easy to break, and how to verify changes.
 LaCLI is a zero-dependency terminal coding agent in the spirit of Claude
 Code / Mistral Vibe: it opens straight to a prompt (no banner), talks to an
 OpenAI-compatible or Anthropic API, executes tools (read/write/edit/bash/
-glob/grep) in a confirm-then-run loop, and adapts live to the GNOME dark/
+glob/grep, plus background jobs and MCP) in a confirm-then-run loop, and adapts live to the GNOME dark/
 light theme.
 
 Hard constraints (do not violate without being asked):
@@ -45,13 +45,21 @@ src/llm.js            chatStream(): SSE streaming for openai/ollama/anthropic,
                       non-streaming fallback, tool-call accumulation,
                       LLMError
 src/tools.js          TOOL_DEFS (JSON schemas) + runTool() implementing
-                      read/write/edit/bash/glob/grep with size caps
+                      read/write/edit/bash/glob/grep with size caps, job_output/
+                      job_wait/job_kill, and the mcp_* bridge
+src/jobs.js           JobManager: every shell command, background jobs, log
+                      files, MetaMonitor slots
+src/mcp.js            MCP client (stdio servers)
+src/resume.js         session discovery across agents
+src/clipboard.js      system clipboard
 src/commands.js       slash-command registry (buildCommands) + completions
                       (slashCompleter + bashCompleter over the read-only greenlist)
 src/approval.js       read-only bash classifier + READONLY_COMMANDS greenlist
 src/policy.js         approval engine: modes, {action,resource,effect} rules,
                       remembered grants, risk floor, decision pipeline (Policy.decide)
 test/core.test.js     unit tests (node:test, zero deps) — run with `npm test`
+test/jobs.test.js     jobs, wake-ups and turn endings, against a scripted fake
+                      model server
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen
 scripts/build-deb.sh  builds dist/lacli_<ver>_all.deb with plain dpkg-deb
@@ -72,7 +80,7 @@ There is no `src/agent.js`; the agent loop lives in `App.turn()` /
    `LineEditor` mutates → `App.refreshPrompt()` → `Renderer.setPrompt`.
 4. On Enter: `/…` (or a colon verb `EX_COMMANDS` maps, e.g. `:q`, `:w file`)
    → `runCommand`; otherwise the text is appended to the
-   transcript and `this.messages`, then `agentLoop()` runs up to 24 turns:
+   transcript and `this.messages`, then `agentLoop()` runs up to `cfg.maxSteps` (24) turns:
    `turn()` streams one completion (offering only the tools the active mode
    has not denied); if it contains tool calls, each goes through
    `Policy.decide` → `allow` runs, `ask` opens the modal, `deny` is refused
@@ -147,7 +155,7 @@ feeds `t._dispatch` directly — no pty needed).
 ## Config & providers
 
 - User config: `~/.config/lacli/config.json` (JSON: `provider`, `model`,
-  `theme`, `zen`, `mode`, `permissions`, `autoApprove` (legacy → `auto`),
+  `zen`, `mode`, `writes`, `mcpServers`, `permissions`, `autoApprove` (legacy → `auto`),
   `maxSteps`, `stallSeconds`, `jobWakeLimit`, `jobCheckins`,
   `jobCheckinMinutes`, `autoResume`, `details`, `autoCompact`, `compactAt`, `contextWindow`,
   `providers`). Env overrides: `LACLI_*` (see `config.js`); `LACLI_DETAILS=1`
@@ -198,7 +206,7 @@ feeds `t._dispatch` directly — no pty needed).
 - Approval policy (`App.confirmTool` + `src/approval.js`): `read`/`glob`/`grep`,
   all clearly read-only `bash` (git reads, file/system/data queries, safe
   inline scripts), and `write`/`edit` inside launch cwd are auto-approved;
-  mutating or shell-executing commands still prompt unless `autoApprove`.
+  mutating or shell-executing commands still prompt, except in `yolo`.
   `src/approval.js` exports `READONLY_COMMANDS` — the ≈200-entry Debian
   read-only greenlist (name + one-line description) that `isReadOnlyBash`
   auto-approves and that drives prompt completion. Per-command guards keep
@@ -259,15 +267,17 @@ feeds `t._dispatch` directly — no pty needed).
 
 - `SYSTEM_PROMPT` is prepended on **every** request (`turn()`), not stored
   in `this.messages`. `this.messages` holds only user/assistant/tool turns.
-- Tool results: content is capped at 20 000 chars; bash output at 8 000;
+- Tool results: content is capped at 20 000 chars (long command output keeps its
+  start and its end, and the log file stays available);
   transcript display at 600 chars (`turn()` truncates the *shown* copy,
   the full output goes back to the model). Displayed output is rolled up by
   default (`appendTool`), with `/details` / `ctrl+t` to expand.
 - Busy indicator: `setBusy(true, 'thinking')` for the agent loop;
   `confirmTool()` switches it to `setBusy(true, 'asking')` while waiting on
-  the `y/a/n/s` approval listener and restores `'thinking'` on the answer.
-- Key routing: `App.onKey` first bails out while `awaitingApproval` (the
-  approval listener owns every byte, `refreshPrompt()` shows a read-only
+  the `y/a/f/n/s` approval listener and restores `'thinking'` on the answer.
+- Key routing: while `awaitingApproval` the approval listener replaces
+  `App.onKey` and owns every key, `ctrl-a` included (test key handling through
+  `Terminal._dispatch`, not by calling `onKey`; `refreshPrompt()` shows a read-only
   "waiting for approval" prompt, and the editor draft is restored on the
   answer). While `running`, all editing keys go to `LineEditor` as usual;
   only `enter` diverts (pushes the line to `queuedInputs`, drained by
@@ -287,12 +297,15 @@ feeds `t._dispatch` directly — no pty needed).
   session. `/sessions` lists candidates, `/resume <source|id>` picks one.
 - Interrupt: Esc or Ctrl-C during a run aborts via `AbortController`; the
   partial assistant turn is not pushed into history (only the "interrupted"
-  note is displayed).
+  note is displayed). A foreground command is killed with its process group;
+  background jobs keep running, but do not wake the agent until the user writes.
+- Quitting leaves background jobs running: `stop()` prints how to stop them and
+  notes them in the session.
 
 ## Testing
 
 ```sh
-npm test                 # node --test (all unit tests, ~17)
+npm test                 # node --test (all unit tests, about 10 s)
 node --test test/core.test.js   # single file
 timeout 60 python3 test/smoke.py  # pty end-to-end; checks screen content
 ```
@@ -305,8 +318,10 @@ Notes:
   character grid — extend it when adding renderer behavior, and pin
   geometry (caret row/col, line content) not just "no crash".
 - `test/smoke.py` spawns the app in a pty with an isolated
-  `XDG_CONFIG_HOME` and a stub model server; it checks content, not
-  geometry. It writes `test/smoke-raw.txt` on failure.
+  `XDG_CONFIG_HOME` and no model server; it checks content, not geometry. Every
+  run writes `test/smoke-raw.txt`.
+- The smoke config lists the repository under `"writes"`: without it, the
+  startup question about the launch folder swallows the first keys typed.
 - Live manual verification uses tmux:
 
 ```sh
@@ -324,7 +339,7 @@ tmux display-message -p -t t "#{history_size}"                  # must stay 0
 ## Building & packaging
 
 ```sh
-./scripts/build-deb.sh          # → dist/lacli_0.1.0_all.deb (dpkg-deb only)
+./scripts/build-deb.sh          # → dist/lacli_<version>_all.deb (dpkg-deb only)
 ./scripts/build-deb.sh 0.2.0    # version override (package.json stays)
 dpkg-buildpackage -us -uc -b    # debhelper route (needs debhelper, fakeroot)
 ```
@@ -332,7 +347,9 @@ dpkg-buildpackage -us -uc -b    # debhelper route (needs debhelper, fakeroot)
 - `scripts/build-deb.sh` is the everyday path: stages `src/` +
   `bin/lacli.js` into `/usr/lib/lacli` + `/usr/bin/lacli`, no extra tooling.
   It reads the version from `package.json` **only** — the debhelper
-  `debian/changelog` is independent; keep both in sync when releasing.
+  `debian/changelog` is independent. A release changes the version in four
+  places: `package.json`, `debian/changelog`, `clientInfo` in `src/mcp.js` and
+  the `dpkg -i` line in `README.md`.
 - Installed layout: sources live at `/usr/lib/lacli/src/`, binary at
   `/usr/bin/lacli`; `bin/lacli.js` resolves the entry from either layout.
 

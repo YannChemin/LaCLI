@@ -809,7 +809,7 @@ export class Policy {
     //     never overrides the risk floor below.
     let covered = null;
     const folderTool = action === 'write' || action === 'edit';
-    if (effect === 'ask' && folderTool && request.target && this.usesFolders() && request.inside !== false) {
+    if (effect === 'ask' && folderTool && request.target && this.usesFolders()) {
       const folders = this.folders();
       if (folders.length && folderCoversPath(folders, request.target)) {
         effect = 'allow';
