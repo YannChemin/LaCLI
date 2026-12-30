@@ -72,6 +72,16 @@ export function metaMonitorSlots(env = process.env) {
   return existsSync(slots) ? slots : null;
 }
 
+/** Write one MetaMonitor slot. Best effort: reporting never disturbs the work. */
+export function writeSlot(slotDir, id, slot) {
+  if (!slotDir) return;
+  try {
+    const tmp = join(slotDir, `.${id}.tmp`);
+    writeFileSync(tmp, JSON.stringify(slot));
+    renameSync(tmp, join(slotDir, id));
+  } catch { /* MetaMonitor or its folder is gone */ }
+}
+
 export class JobManager {
   constructor({
     dir, onEnd = null, onQuiet = null, slotDir = null, quietMs = 5 * 60_000,
@@ -259,11 +269,6 @@ export class JobManager {
     if (text === job.slotText && Date.now() - job.slotAt < 60_000) return;
     job.slotText = text;
     job.slotAt = Date.now();
-    const id = `lacli-${process.pid}-job${job.id}`;
-    try {
-      const tmp = join(this.slotDir, `.${id}.tmp`);
-      writeFileSync(tmp, text);
-      renameSync(tmp, join(this.slotDir, id));
-    } catch { /* reporting never disturbs the job */ }
+    writeSlot(this.slotDir, `lacli-${process.pid}-job${job.id}`, slot);
   }
 }

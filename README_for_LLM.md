@@ -47,6 +47,7 @@ src/llm.js            chatStream(): SSE streaming for openai/ollama/anthropic,
 src/tools.js          TOOL_DEFS (JSON schemas) + runTool() implementing
                       read/write/edit/bash/glob/grep with size caps, job_output/
                       job_wait/job_kill, and the mcp_* bridge
+src/todo.js           TODO.md format, parser and writer, TODO run instructions
 src/jobs.js           JobManager: every shell command, background jobs, log
                       files, MetaMonitor slots
 src/mcp.js            MCP client (stdio servers)
@@ -80,7 +81,7 @@ There is no `src/agent.js`; the agent loop lives in `App.turn()` /
    `LineEditor` mutates → `App.refreshPrompt()` → `Renderer.setPrompt`.
 4. On Enter: `/…` (or a colon verb `EX_COMMANDS` maps, e.g. `:q`, `:w file`)
    → `runCommand`; otherwise the text is appended to the
-   transcript and `this.messages`, then `agentLoop()` runs up to `cfg.maxSteps` (24) turns:
+   transcript and `this.messages`, then `agentLoop()` runs up to `cfg.maxSteps` (50, unlimited in a TODO run) turns:
    `turn()` streams one completion (offering only the tools the active mode
    has not denied); if it contains tool calls, each goes through
    `Policy.decide` → `allow` runs, `ask` opens the modal, `deny` is refused
@@ -177,6 +178,24 @@ feeds `t._dispatch` directly — no pty needed).
   in the config. Modals replace `term._listener`, so `onKey` does not run while
   one is open; each modal handles `ctrl-a` itself. A rule denying a whole tool makes
   `visibleTools()` hide it from the request.
+- TODO runs (`src/todo.js` + `App.startTodo/taskStatus/keepTodoGoing`): while
+  `this.todo` is set there is no step limit and no `jobWakeLimit`, and `turn()` adds
+  `runInstructions` + `TODO_FORMAT` to the system prompt and `task_status` to the
+  tools. `task_status` bypasses the policy because it is a signal, but writes the
+  file only if an `edit` of it is not denied. `turn()` returns `'decision'` to stop
+  for the user; `todo.waiting` then holds job wake-ups back. A reply without a
+  signal goes to `keepTodoGoing`; `MAX_IDLE_REPLIES` steps without a real tool call
+  end the run, which is the only guard against an endless loop. `deliverQueued`
+  hands typed messages over at each step. The TODO.md format is defined once, in
+  `TODO_FORMAT`; change `parseTodo`, `checkTodo` and the README with it.
+- TODO.md conversion (`App.convertTodo`, from `start()`, `onSubmit` and `/todo
+  convert`): the parser is strict on purpose, do not teach it other formats. Any
+  other file is converted by the model first, in a separate message list
+  (`this.converting` is set meanwhile, and keeps notices and typed lines out).
+  `checkConversion` judges the file, not the model's word: `checkTodo` must be
+  empty and `lostLines` small, or the original is restored and the file is used
+  'as-is', without a run. Hashes of texts that failed are in
+  `~/.local/share/lacli/todo-backups/failed`.
 - Background jobs (`src/jobs.js` + `App.onJobEnd/wakeIfIdle/deliverNotices`):
   every `bash` call is a `JobManager` job in its own process group, logging to
   `~/.local/share/lacli/jobs/<session>/job-N.log`. It gets a number only when it

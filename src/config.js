@@ -177,7 +177,7 @@ export class Config {
         : null;
     const positive = (v, fallback) => (Number(v) > 0 ? Number(v) : fallback);
     // Model requests per message before LaCLI stops and says so.
-    this.maxSteps = Math.ceil(positive(this.file.maxSteps, 24));
+    this.maxSteps = Math.ceil(positive(this.file.maxSteps, 50));
     // Silence from the model server before the request is retried. Node gives
     // up on its own at 300 s, so a larger number has no effect.
     this.stallMs = positive(this.file.stallSeconds, 290) * 1000;

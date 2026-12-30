@@ -32,6 +32,9 @@ That's the whole interface.
   approval is waiting, entry is temporarily disabled until the question is
   answered (`y` `a` `f` `n` `s` or `ctrl+a`); the pending draft is restored
   afterwards.
+- **TODO runs** — point it at a `TODO.md` and it keeps going, without a step
+  limit, until the work is finished or a design choice needs you. See
+  [TODO runs](#todo-runs).
 - **Background jobs** — slow commands keep running while the agent works or
   rests, and their result wakes it up, so you do not have to type "continue".
   See [Background jobs](#background-jobs).
@@ -90,7 +93,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.2.10_all.deb
+sudo dpkg -i dist/lacli_0.2.12_all.deb
 lacli
 ```
 
@@ -131,6 +134,7 @@ startup.
 | `/theme auto\|dark\|light` | force the color theme |
 | `/context` | how full the model's window is and where the limit came from |
 | `/compact [on\|off\|status]` | summarize and shrink conversation history now, or set the habit |
+| `/todo [<request>\|new\|check\|convert\|stop]` | work through `TODO.md` until it is finished or needs you |
 | `/jobs [kill <n> \| checkin on\|off]` | list background jobs, stop one, or switch the check-in on silent jobs |
 | `/save` | save transcript to a file |
 | `/mode [plan\|ask\|guarded\|auto\|yolo]` | show or set the approval mode |
@@ -292,6 +296,75 @@ overrides even `auto`, and the "do not retry" decline text are
 command class no blanket mode may cover, and `(a)ll` / `(s)kip all` grouping are
 [aider](https://github.com/Aider-AI/aider)'s.
 
+## TODO runs
+
+Name an existing `TODO.md` in a message ("do T3 of TODO.md"), or type `/todo`, and
+LaCLI starts a run. It has no step limit and stops only when:
+
+- **a decision is needed**: a design choice only you can make. The question and
+  its options are shown; type your answer and the run goes on;
+- **everything you asked for is finished**. After each item it goes straight on
+  to the next one your request covers;
+- you press `esc` or type `/todo stop`, or the model sends three replies in a row
+  without doing any work.
+
+A reply that just stops, without one of these signals, sends the model back to
+work. What you type during a run reaches it at the next step. Approvals still
+ask: choose `/mode auto` or press `ctrl+a` for a run that nobody watches.
+
+### The TODO.md format
+
+```markdown
+# TODO
+
+## Import
+
+- [x] T1: Read the header
+  - Goal: band centres and widths come from the file
+  - Done when: `npm test` passes
+  - Result: parser added, 12 tests pass
+- [?] T2: Store the cube
+  - Goal: a cube can be reopened without the source file
+  - Done when: reopening gives identical values
+  - Question: which layout should be the default?
+  - Options: A) tiled B) one file per band
+- [ ] T3: Write the manual page
+  - Goal: every option is explained
+  - Done when: the page builds without warnings
+  - Where: docs/
+  - After: T2
+```
+
+| State | Meaning |
+|---|---|
+| `[ ]` | open |
+| `[~]` | in progress |
+| `[x]` | done, with a `Result:` line |
+| `[?]` | waiting for you, with `Question:` and `Options:`; answer in the chat or as `Decision:` in the file |
+| `[-]` | dropped |
+
+Item numbers are unique and never reused. `Goal` and `Done when` are required on
+open items; `Where` and `After` (items that come first) are optional. LaCLI writes
+states, results and questions into the file itself, and the status line counts
+the items done.
+
+`/todo new` creates a file and `/todo check` lists what differs from the format.
+
+### Files in another format
+
+This is the only format LaCLI works with. When it starts in a folder whose
+`TODO.md` differs, it has the model convert the file straight away; the same
+happens before a run on a file elsewhere, and with `/todo convert`. LaCLI then
+checks the result itself: mistakes and missing lines go back to the model up to
+three times. The original is always kept in `~/.local/share/lacli/todo-backups/`.
+
+If the conversion still fails, the original text is put back and LaCLI treats the
+file like any other: the agent reads and edits it on request, but there is no TODO
+run, no item count, and the usual step limit applies. It does not try that text
+again until the file changes or you type `/todo convert`. The same goes for `plan`
+mode, where nothing is converted. `esc` stops a conversion and also puts the
+original back.
+
 ## Background jobs
 
 A model only exists while a request is running, so it cannot wait for anything
@@ -319,7 +392,7 @@ silent job, which is why it is off.
 
 LaCLI also follows up on truncated and empty replies, retries when the model
 server is silent for `"stallSeconds"` (290), and says so when it stops after
-`"maxSteps"` requests (24).
+`"maxSteps"` requests (50).
 
 ## Context window & auto-compact
 
@@ -424,7 +497,7 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `autoCompact` | `true` | summarize old turns by itself |
 | `compactAt` | `0.5` | how full the window may get first |
 | `contextWindow` | from the model | window size in tokens; also `$LACLI_CONTEXT_WINDOW` |
-| `maxSteps` | `24` | model requests per message before LaCLI pauses and says so |
+| `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a TODO run) |
 | `stallSeconds` | `290` | silence from the server before a retry; more than 300 has no effect |
 | `jobWakeLimit` | `10` | turns that jobs may start between two of your messages |
 | `jobCheckins` | `false` | look at jobs that go silent; `$LACLI_JOB_CHECKINS` wins |
@@ -483,6 +556,7 @@ src/theme.js      GNOME theme detection + live monitoring
 src/config.js     providers, config persistence, model discovery
 src/llm.js        streaming chat (OpenAI-compatible + Anthropic)
 src/tools.js      agent tools (read/write/edit/bash/glob/grep, job_*, mcp_*)
+src/todo.js       TODO.md format and TODO run instructions
 src/jobs.js       shell processes, background jobs, MetaMonitor slots
 src/mcp.js        MCP tool servers
 src/resume.js     finding sessions of other agents

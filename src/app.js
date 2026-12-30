@@ -3,9 +3,9 @@
 // commands, and session persistence.
 // ---------------------------------------------------------------------------
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 
 import { Terminal, LineEditor } from './terminal.js';
@@ -15,7 +15,11 @@ import {
 } from './theme.js';
 import { Config, CONFIG_PATH, PERMISSIONS_PATH, anthropicKeySource } from './config.js';
 import { chatStream, LLMError, TRUNCATED } from './llm.js';
-import { JobManager, formatDuration, lastLines, metaMonitorSlots } from './jobs.js';
+import { JobManager, formatDuration, lastLines, metaMonitorSlots, writeSlot } from './jobs.js';
+import {
+  TODO_FORMAT, TODO_TEMPLATE, CONVERT_REQUEST, TASK_STATUS_DEF, runInstructions, todoFileIn, mentionsTodo,
+  findTodo, parseTodo, readTodo, progress, nextItem, checkTodo, lostLines, markItem,
+} from './todo.js';
 import { TOOL_DEFS, runTool, setMcpManager } from './tools.js';
 import { buildCommands, slashCompleter, bashCompleter, exToSlash, exWrites } from './commands.js';
 import { copyToClipboard } from './clipboard.js';
@@ -40,9 +44,14 @@ Format responses in markdown suitable for a terminal (short lines, code fences).
 
 const SESSIONS_DIR = join(homedir(), '.local', 'share', 'lacli', 'sessions');
 const JOBS_DIR = join(homedir(), '.local', 'share', 'lacli', 'jobs');
+const BACKUP_DIR = join(homedir(), '.local', 'share', 'lacli', 'todo-backups');
 
 // Consecutive replies LaCLI will ask the model to finish or repeat by itself.
 const MAX_NUDGES = 2;
+// Replies in a row without any real work before a TODO run gives up.
+const MAX_IDLE_REPLIES = 3;
+// How often a TODO.md conversion may be sent back for correction.
+const MAX_CONVERT_FIXES = 3;
 
 // What a refusal says back to the model. Goose's DECLINED_RESPONSE exists
 // because a bare "denied" makes a model retry with a variation forever; opencode
@@ -138,6 +147,8 @@ export class App {
     this.autoWakes = 0;        // turns started by jobs since the last message
     this.wakePaused = false;   // Esc: nothing restarts until the user speaks
     this.commandBusy = false;
+    this.todo = null;          // the TODO run, see src/todo.js
+    this.converting = null;    // set while a TODO.md is brought into the format
     this.usage = { prompt: 0, completion: 0 };
     // Context window bookkeeping (src/context.js). `reported` is what the
     // server counted for the prompt it just saw; `reportedAt` is how long the
@@ -309,6 +320,10 @@ export class App {
     // because a yes here is worth more than a dozen `a` answers later.
     await this.offerWorkingFolder();
 
+    // One format for every TODO.md, so nothing else has to cope with others.
+    const todoFile = findTodo(this.cwd);
+    if (todoFile) await this.convertTodo(todoFile);
+
     if (this.opts.initialPrompt) {
       this.onSubmit(this.opts.initialPrompt);
     }
@@ -421,6 +436,10 @@ export class App {
     if (mode !== 'guarded') approve = ` · ${mode}`;
     if (mode === 'yolo') approve = ' · yolo';
     if (this.policy.skippedTurn) approve += ' · skipping';
+    if (this.todo) {
+      const { done, total } = progress(readTodo(this.todo.file));
+      approve += ` · TODO${total ? ` ${done}/${total}` : ''}${this.todo.waiting ? ' waiting for you' : ''}`;
+    }
     const nJobs = this.jobs?.running().length || 0;
     if (nJobs) approve += ` · ${nJobs} job${nJobs > 1 ? 's' : ''} running`;
     const details = this.details ? ' · details' : '';
@@ -607,12 +626,24 @@ export class App {
     // A finished job may have started a turn in the meantime.
     if (this.running) { this.queuedInputs.push(trimmed); return; }
 
+    let todoFile = todoFileIn(trimmed, this.cwd);
+    if (todoFile) {
+      const ready = await this.convertTodo(todoFile);
+      if (ready === 'stopped') {
+        this.renderer.appendText(paint('warn', '  your message was not sent either: send it again to go on', this.palette));
+        return;
+      }
+      if (ready === 'as-is') todoFile = null; // an ordinary request, without a run
+    }
+
     this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${trimmed}`]);
     this.transcriptLog.push({ role: 'user', text: trimmed });
     this.messages.push({ role: 'user', content: trimmed });
     this.goal = trimmed;
     this.autoWakes = 0;
     this.wakePaused = false;
+    if (todoFile) this.startTodo(todoFile, trimmed);
+    if (this.todo) this.todo.waiting = false; // this message is the answer
     this.refreshPrompt();
     await this.agentLoop();
   }
@@ -635,6 +666,261 @@ export class App {
     this.updateStatus();
     this.saveSession();
     this.wakeIfIdle();
+  }
+
+  // --- TODO runs -------------------------------------------------------------------
+
+  startTodo(file, request) {
+    const fresh = !this.todo;
+    this.todo = { file, request, waiting: false, idle: 0 };
+    if (fresh) {
+      this.renderer.appendText(paint('accent2',
+        `  ▶ TODO run on ${file}: no step limit, stops when it is finished or needs a decision (Esc stops it)`, this.palette));
+    }
+    this.todoSlot('running', request);
+    this.updateStatus();
+  }
+
+  /** Have the model bring a TODO.md into the format. The work happens in a
+   *  conversation of its own, so a long file does not fill the user's.
+   *  Returns 'ready' when the file follows the format, 'stopped' when the user
+   *  pressed Esc, and 'as-is' when it stays in its own format: the policy
+   *  forbids changing it, or the conversion failed. A text that failed once is
+   *  only tried again with `force` (/todo convert) or after an edit. */
+  async convertTodo(file, { force = false } = {}) {
+    const say = (role, s) => this.renderer.appendText(paint(role, `  ${s}`, this.palette));
+    const original = readFileSync(file, 'utf8');
+    const problems = checkTodo(original);
+    if (!problems.length) return 'ready';
+    const asIs = 'LaCLI works with it as an ordinary file, without a TODO run';
+    if (!this.policy.interactive || this.policy.decide('edit', { path: file }).effect === 'deny') {
+      say('dim', `${file} is not in the LaCLI format, and the approval policy forbids changing it: ${asIs}`);
+      return 'as-is';
+    }
+    const dir = this.backupDir || BACKUP_DIR;
+    const failedList = join(dir, 'failed');
+    const hash = createHash('sha256').update(original).digest('hex');
+    if (!force && existsSync(failedList) && readFileSync(failedList, 'utf8').includes(hash)) {
+      say('dim', `${file} could not be converted before: ${asIs} (/todo convert tries again)`);
+      return 'as-is';
+    }
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backup = join(dir, `${stamp}-${basename(dirname(file))}-TODO.md`);
+    writeFileSync(backup, original, { encoding: 'utf8', mode: 0o600 });
+    say('accent2', `${file} is not in the LaCLI format (${problems.length} differences): converting it (Esc stops this)`);
+    say('dim', `original kept in ${backup}`);
+
+    const mine = { messages: this.messages, goal: this.goal, todo: this.todo };
+    const convert = { original, tries: 0, accepted: false, ended: '' };
+    this.converting = convert;
+    this.todo = { file, request: CONVERT_REQUEST, waiting: false, idle: 0 };
+    this.messages = [{ role: 'user', content: `[Automatic message from LaCLI, not typed by the user] ${file}: ${CONVERT_REQUEST}\n\nDifferences found:\n${problems.slice(0, 40).join('\n')}` }];
+    this.resetContextCounters();
+    this.todoSlot('running', 'converting to the LaCLI format');
+    try {
+      await this.agentLoop();
+    } finally {
+      this.endTodo('failed', 'conversion stopped');
+      this.converting = null;
+      Object.assign(this, mine);
+      this.wakePaused = false;
+      this.resetContextCounters();
+      this.updateStatus();
+      this.saveSession();
+    }
+    if (convert.accepted) return 'ready';
+    writeFileSync(file, original, 'utf8');
+    if (convert.ended === 'stopped') {
+      say('warn', `conversion stopped: ${file} is back to its original text`);
+      return 'stopped';
+    }
+    // A lost connection says nothing about the file, so it is not remembered.
+    if (convert.ended !== 'error') appendFileSync(failedList, `${hash}\n`);
+    say('warn', `the conversion failed: ${file} is back to its original text. ${asIs} (/todo convert tries again)`);
+    return 'as-is';
+  }
+
+  /** The model says the conversion is finished: believe the file instead. */
+  checkConversion() {
+    const c = this.converting;
+    let text = '';
+    try { text = readFileSync(this.todo.file, 'utf8'); } catch { /* moved away: reported as lost below */ }
+    const problems = text.trim() ? checkTodo(text) : ['the file is empty or gone'];
+    const lost = lostLines(c.original, text);
+    const { length: all } = c.original.split('\n').filter((l) => l.trim());
+    if ((problems.length || lost.length) && c.tries < MAX_CONVERT_FIXES) {
+      c.tries += 1;
+      return [`Not finished yet. Correct this and call finished again.\n${[
+        problems.length && `Differences from the format:\n${problems.slice(0, 40).join('\n')}`,
+        lost.length && `${lost.length} lines of the original seem to be missing, for example:\n${lost.slice(0, 20).join('\n')}`,
+      ].filter(Boolean).join('\n')}`, null];
+    }
+    c.accepted = !problems.length && lost.length <= all / 20;
+    if (c.accepted) {
+      const { total } = progress(parseTodo(text));
+      this.renderer.appendText(paint('accent2', `  ✔ TODO.md converted: ${total} items`, this.palette));
+      if (lost.length) {
+        this.renderer.appendText(paint('warn', `  ${lost.length} original lines may be missing, compare with the kept original: ${lost[0].trim().slice(0, 80)}`, this.palette));
+      }
+    }
+    this.endTodo(c.accepted ? 'done' : 'failed', 'conversion');
+    return ['The conversion is closed.', 'done'];
+  }
+
+  endTodo(state, detail) {
+    if (!this.todo) return;
+    this.todoSlot(state, detail);
+    this.todo = null;
+    this.updateStatus();
+  }
+
+  /** MetaMonitor: items done out of all items, https://github.com/YannChemin/MetaMonitor */
+  todoSlot(state, detail) {
+    const { done, total } = progress(readTodo(this.todo.file));
+    const slot = {
+      name: `LaCLI TODO: ${this.cwd.split('/').pop()}`, detail: String(detail || '').slice(0, 120), state, pid: process.pid,
+    };
+    if (total) slot.percent = Math.round((100 * done) / total);
+    writeSlot(this.jobs?.slotDir, `lacli-${process.pid}-todo`, slot);
+  }
+
+  /** The model's signal. Returns [text for the model, turn result or null]. */
+  taskStatus({ status, item, summary = '', question = '', options = [] }) {
+    if (this.converting) {
+      return status === 'finished' ? this.checkConversion()
+        : ['Noted. Only finished is needed during a conversion; decide yourself, and keep the wording of the file where in doubt.', null];
+    }
+    const p = this.palette;
+    const { file } = this.todo;
+    const id = /T\d+/i.exec(item || '')?.[0].toUpperCase();
+    const mark = (state, fields) => {
+      if (!id) return '';
+      if (this.policy.decide('edit', { path: file }).effect === 'deny') return ` ${file} was not changed: the approval policy forbids it.`;
+      try {
+        return markItem(file, id, state, fields) ? ` ${id} is updated in the file.`
+          : ` Error: the file has no item ${id}.`;
+      } catch (err) { return ` The file could not be updated: ${err.message}.`; }
+    };
+    const label = [id, summary].filter(Boolean).join(': ');
+    switch (status) {
+      case 'started': {
+        const note = mark('active');
+        this.todoSlot('running', id);
+        return [`Noted.${note}`, null];
+      }
+      case 'step_done': {
+        if (!id) return ['Error: step_done requires the item number.', null];
+        const note = mark('done', { Result: summary });
+        const items = readTodo(file);
+        const { done, total } = progress(items);
+        this.renderer.appendText(paint('accent2', `  ✔ ${label} (${done}/${total})`, p));
+        this.todoSlot('running', label);
+        const next = nextItem(items);
+        const rest = next ? `Next item in the file:\n${next.text}\nGo on with it if the request covers it; otherwise call task_status with finished.`
+          : items.some((i) => ['open', 'decision'].includes(i.state))
+            ? 'The remaining items wait for a decision or for another item. If the request is covered, call finished; otherwise needs_decision.'
+            : 'No open item is left. If the request is covered, call finished; otherwise go on.';
+        return [`Noted.${note} ${rest}`, null];
+      }
+      case 'needs_decision': {
+        if (!question.trim()) return ['Error: needs_decision requires a question the user can answer.', null];
+        const list = Array.isArray(options) ? options.map(String) : [String(options)];
+        const lettered = list.map((o, i) => (/^[A-Z][).]/.test(o) ? o : `${String.fromCharCode(65 + i)}) ${o}`));
+        const note = mark('decision', { Question: question, Options: lettered.join(' ') });
+        this.todo.waiting = true;
+        this.renderer.appendText(paint('warn', `  ◆ decision needed${id ? ` for ${id}` : ''}: ${question}`, p));
+        for (const o of lettered) this.renderer.appendText(paint('fg', `      ${o}`, p));
+        this.renderer.appendText(paint('dim', '  type your answer and the run goes on', p));
+        this.transcriptLog.push({ role: 'assistant', text: `Decision needed: ${question}\n${lettered.join('\n')}` });
+        this.todoSlot('blocked', question);
+        return [`The user has been asked.${note} Their answer is the next message${id ? `: record it as "- Decision: ..." under ${id}, call task_status with started, and go on` : ''}.`, 'decision'];
+      }
+      case 'waiting_for_job':
+        if (!this.liveNotices().length && !this.jobs?.running().some((j) => j.epoch === this.jobEpoch)) {
+          return ['Error: no background job is running. Go on with the work.', null];
+        }
+        return ['You will be told when the job ends.', 'done'];
+      case 'finished':
+        this.renderer.appendText(paint('accent2', `  ■ TODO run finished${label ? ` — ${label}` : ''}`, p));
+        this.endTodo('done', label);
+        return ['The run is closed.', 'done'];
+      default:
+        return ['Error: status must be started, step_done, needs_decision, waiting_for_job or finished.', null];
+    }
+  }
+
+  /** A reply ended without a signal: send the model back to work, unless it
+   *  has stopped working altogether. */
+  keepTodoGoing() {
+    if (this.todo.idle >= MAX_IDLE_REPLIES) {
+      this.renderer.appendText(paint('warn',
+        `  ■ TODO run stopped: ${MAX_IDLE_REPLIES} replies in a row without any work${this.converting ? '' : ' — /todo resumes it'}`, this.palette));
+      this.endTodo('failed', 'no work in the last replies');
+      return 'done';
+    }
+    this.addNote('[Automatic message from LaCLI, not typed by the user] The TODO run is still active. Go on with the work. '
+      + 'If the request is covered, call task_status with finished; if only the user can make the next choice, call it with needs_decision.');
+    return 'continue';
+  }
+
+  /** The run may last for hours, so what the user types joins the next step
+   *  instead of waiting for the end. */
+  deliverQueued() {
+    if (this.converting) return true; // not a conversation with the user
+    if (this.queuedInputs.some((t) => /^[/:]todo\s+stop$/i.test(t))) {
+      this.queuedInputs = this.queuedInputs.filter((t) => !/^[/:]todo\s+stop$/i.test(t));
+      this.cmdTodo('stop');
+      return false;
+    }
+    for (const text of this.queuedInputs.filter((t) => !/^[/:]/.test(t))) {
+      this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${text}`]);
+      this.transcriptLog.push({ role: 'user', text });
+      this.addNote(`[Message typed by the user during the run]\n${text}`);
+    }
+    this.queuedInputs = this.queuedInputs.filter((t) => /^[/:]/.test(t));
+    return true;
+  }
+
+  cmdTodo(args) {
+    const p = this.palette;
+    const text = (args || '').trim();
+    const say = (role, s) => this.renderer.appendText(paint(role, `  ${s}`, p));
+    const word = text.toLowerCase();
+    if (word === 'stop') {
+      say('dim', this.todo ? 'TODO run stopped — /todo resumes it' : 'no TODO run is active');
+      this.endTodo('paused', 'stopped by the user');
+      return;
+    }
+    const file = findTodo(this.cwd);
+    if (word === 'new') {
+      if (file) { say('err', `${file} already exists — /todo convert changes it to the format`); return; }
+      const path = join(this.cwd, 'TODO.md');
+      writeFileSync(path, TODO_TEMPLATE, { encoding: 'utf8', flag: 'wx' });
+      say('accent2', `created ${path}`);
+      this.renderer.append(TODO_FORMAT.split('\n').map((l) => paint('dim', `  ${l}`, p)));
+      return;
+    }
+    if (!file) { say('err', `no TODO.md in ${this.cwd} — /todo new creates one`); return; }
+    if (word === 'check') {
+      const text = readFileSync(file, 'utf8');
+      const items = parseTodo(text);
+      const problems = checkTodo(text);
+      const { done, total } = progress(items);
+      say('fg', `${file}: ${done}/${total} done, ${problems.length ? `${problems.length} differences from the format` : 'follows the format'}`);
+      for (const x of problems.slice(0, 20)) say('dim', `  ${x}`);
+      if (problems.length > 20) say('dim', `  … and ${problems.length - 20} more`);
+      if (problems.length) say('dim', '/todo convert has the model correct it');
+      return;
+    }
+    if (word === 'convert') {
+      setImmediate(async () => {
+        if (await this.convertTodo(file, { force: true }) === 'ready') say('dim', `${file} follows the format`);
+      });
+      return;
+    }
+    const request = text || 'Work through the open items, in order.';
+    setImmediate(() => { this.onSubmit(`${basename(file)}: ${request}`); });
   }
 
   // --- background jobs -----------------------------------------------------------
@@ -667,13 +953,14 @@ export class App {
   /** Start a turn because a job has news, unless something else is going on:
    *  then the news goes out with the next request anyway. */
   wakeIfIdle() {
-    if (this.running || this.commandBusy || this.awaitingApproval) return;
+    if (this.running || this.commandBusy || this.awaitingApproval || this.converting) return;
     const news = this.liveNotices().filter((n) => n.wake);
     if (!news.length) return;
-    if (this.wakePaused || this.autoWakes >= this.cfg.jobWakeLimit) {
+    const deciding = this.todo?.waiting;
+    if (deciding || this.wakePaused || (!this.todo && this.autoWakes >= this.cfg.jobWakeLimit)) {
       if (news.every((n) => n.held)) return; // already said so
       for (const n of news) n.held = true;
-      const why = this.wakePaused ? 'you interrupted the agent'
+      const why = deciding ? 'your decision comes first' : this.wakePaused ? 'you interrupted the agent'
         : `${this.autoWakes} automatic turns since your last message`;
       this.renderer.appendText(paint('dim', `  (not resuming by itself: ${why}. The result goes with your next message)`, this.palette));
       return;
@@ -684,6 +971,7 @@ export class App {
 
   /** Hand the waiting news to the model, just before a request. */
   deliverNotices() {
+    if (this.converting) return; // news belongs in the user's conversation
     const live = this.liveNotices();
     this.notices = [];
     for (const { job, quiet } of live) {
@@ -761,23 +1049,35 @@ export class App {
     this.nudges = 0;
     this.retries = 0;
 
-    const maxSteps = this.cfg.maxSteps || 24;
+    // Asked again at every step: a TODO run has no limit, and may end midway.
+    const maxSteps = () => (this.todo ? Infinity : this.cfg.maxSteps || 50);
+    if (this.todo) this.todo.idle = 0;
     try {
       let result = 'continue';
-      for (let i = 0; i < maxSteps && result === 'continue'; i++) {
+      for (let i = 0; i < maxSteps() && result === 'continue'; i++) {
+        if (this.todo && !this.deliverQueued()) { result = 'done'; break; }
         this.deliverNotices();
         result = await this.turn();
         // A job ended while the model was writing its goodbye.
-        if (result === 'done' && this.liveNotices().some((n) => n.wake)) result = 'continue';
+        if (result === 'done' && !this.converting && this.liveNotices().some((n) => n.wake)) result = 'continue';
       }
-      if (result === 'interrupted') this.wakePaused = true;
+      if (result === 'interrupted') {
+        this.wakePaused = true;
+        if (this.converting) this.converting.ended = 'stopped';
+        else if (this.todo) this.cmdTodo('stop');
+      }
       if (result === 'continue') {
         this.renderer.endStream();
         this.renderer.appendText(paint('warn',
-          `  ■ paused after ${maxSteps} steps, the task may not be finished — type "continue" to go on ("maxSteps" in the config sets the limit)`, this.palette));
+          `  ■ paused after ${maxSteps()} steps, the task may not be finished — type "continue" to go on ("maxSteps" in the config sets the limit)`, this.palette));
       }
     } catch (err) {
       this.handleError(err);
+      if (this.converting) this.converting.ended = 'error';
+      else if (this.todo) {
+        this.todoSlot('blocked', err.message);
+        this.renderer.appendText(paint('dim', '  the TODO run is still open — type "continue" to go on', this.palette));
+      }
     } finally {
       this.running = false;
       this.abort = null;
@@ -821,7 +1121,11 @@ export class App {
     // Never send a prompt we already know is half the window: compact first,
     // while the model still has something to summarize from.
     if (attempt === 0 && this.autoCompactDue()) await this.compact({ auto: true });
-    const note = this.modeNote();
+    const note = [
+      this.modeNote(),
+      this.todo && runInstructions(this.todo),
+      (this.todo || mentionsTodo(this.goal)) && TODO_FORMAT,
+    ].filter(Boolean).join('\n\n');
     const apiMessages = [
       { role: 'system', content: note ? `${SYSTEM_PROMPT}\n\n${note}` : SYSTEM_PROMPT },
       ...this.messages,
@@ -829,6 +1133,7 @@ export class App {
     // A denied tool is not offered at all, so the model cannot try to use it
     // (opencode isActionDenied drives tool discovery the same way).
     const tools = this.policy.visibleTools(TOOL_DEFS);
+    if (this.todo) tools.push(TASK_STATUS_DEF);
     // The server counts the system prompt and the tool schemas too, and neither
     // is in this.messages: carry their size as a constant on top of its number.
     this.ctx.overhead = estimateTokens([apiMessages[0]])
@@ -919,6 +1224,7 @@ export class App {
       const what = truncated ? 'the reply was cut off by the output limit' : 'the model sent an empty reply';
       if (this.nudges >= MAX_NUDGES) {
         this.renderer.appendText(paint('warn', `  ■ stopped: ${what} ${MAX_NUDGES + 1} times in a row`, this.palette));
+        this.endTodo('failed', what);
         return 'done';
       }
       this.nudges += 1;
@@ -936,7 +1242,16 @@ export class App {
     this.messages.push(assistantMsg);
     if (textBuf) this.transcriptLog.push({ role: 'assistant', text: textBuf });
 
-    if (!toolCalls.length) return 'done';
+    if (!toolCalls.length) {
+      if (!this.todo) return 'done';
+      this.todo.idle += 1;
+      return this.keepTodoGoing();
+    }
+
+    // A step with real work in it shows the TODO run is alive.
+    const working = toolCalls.some((tc) => tc.function.name !== 'task_status');
+    if (this.todo) this.todo.idle = working ? 0 : this.todo.idle + 1;
+    let signal = null;
 
     // Execute tools.
     for (const tc of toolCalls) {
@@ -944,6 +1259,14 @@ export class App {
       let args;
       try { args = JSON.parse(tc.function.arguments || '{}'); } catch { args = {}; }
       const summary = this.toolSummary(name, args);
+
+      // A signal to LaCLI, not an action: nothing to approve.
+      if (name === 'task_status') {
+        const [text, result] = this.todo ? this.taskStatus(args || {}) : ['No TODO run is active.', null];
+        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: text });
+        signal = result || signal;
+        continue;
+      }
 
       const decision = this.policy.decide(name, args);
 
@@ -1011,7 +1334,8 @@ export class App {
         return 'interrupted';
       }
     }
-    return 'continue';
+    if (!signal && this.todo?.idle >= MAX_IDLE_REPLIES) return this.keepTodoGoing();
+    return signal || 'continue';
   }
 
   toolSummary(name, args) {
@@ -1296,6 +1620,7 @@ export class App {
     this.jobEpoch = (this.jobEpoch || 0) + 1;
     this.notices = [];
     this.goal = '';
+    this.endTodo('paused', 'the conversation changed');
   }
 
   cmdClear() {

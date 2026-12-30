@@ -10,6 +10,9 @@ import { JobManager, formatDuration, readLog } from '../src/jobs.js';
 import { chatStream } from '../src/llm.js';
 import { Policy, MODES } from '../src/policy.js';
 import { themeFor } from '../src/theme.js';
+import {
+  checkTodo, lostLines, markItem, nextItem, parseTodo, progress, todoFileIn, TODO_FORMAT, TODO_TEMPLATE,
+} from '../src/todo.js';
 import { runTool } from '../src/tools.js';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'lacli-jobs-test-'));
@@ -284,4 +287,216 @@ test('repair: Esc between two tool calls leaves every call answered', () => {
   ];
   app.repairToolCalls();
   assert.deepEqual(app.messages.slice(1).map((m) => m.tool_call_id), ['a', 'b']);
+});
+
+// --- TODO runs --------------------------------------------------------------
+
+const TODO = `# TODO
+
+Intro text.
+
+- [ ] T1: First
+  - Goal: one
+  - Done when: checked
+
+  More about T1.
+- [ ] T2: Second
+  - Goal: two
+  - Done when: checked
+  - After: T1
+
+## Notes
+
+- plain bullet
+`;
+const status = (args) => ({ tool: 'task_status', raw: JSON.stringify(args) });
+async function todoApp(t, replies, cfg) {
+  const app = await makeApp(t, replies, { maxSteps: 2, ...cfg });
+  app.cwd = tmp();
+  app.backupDir = tmp();
+  app.file = join(app.cwd, 'TODO.md');
+  writeFileSync(app.file, TODO);
+  return app;
+}
+
+test('todo: the format parses, checks and points at the next item', () => {
+  const items = parseTodo(TODO);
+  assert.deepEqual(items.map((i) => [i.id, i.state]), [['T1', 'open'], ['T2', 'open']]);
+  assert.deepEqual(checkTodo(TODO), []);
+  assert.deepEqual(checkTodo(TODO_TEMPLATE), []);
+  assert.deepEqual(checkTodo(''), []);
+  assert.deepEqual(checkTodo(TODO_FORMAT).filter((p) => !/After names/.test(p)), []);
+  assert.equal(nextItem(items).id, 'T1');
+  assert.equal(nextItem(parseTodo(TODO.replace('[ ] T1', '[?] T1'))), null, 'T2 waits for T1');
+  assert.equal(nextItem(parseTodo('- [?] T1: a\n  - Decision: B')).id, 'T1', 'answered in the file');
+  assert.deepEqual(progress(parseTodo('- [x] T1: a\n- [-] T2: b\n- [ ] T3: c')), { done: 1, total: 2 });
+  const bad = checkTodo('- [ ] a\n* [ ] T5: b\n- [ ] T1: c\n  - [ ] T6: nested\n- [x] T1: d\n- [?] T2: e\n  - After: T9');
+  for (const re of [/line 1:/, /line 2:/, /line 4:/, /used twice/, /no "Question"/, /T9/, /no "Done when"/]) assert.match(bad.join('\n'), re);
+  assert.match(checkTodo('# TODO\n\nJust prose.')[0], /no items/);
+  assert.equal(parseTodo('```\n- [ ] T1: example\n```').length, 0, 'code blocks are not items');
+});
+
+test('todo: marking an item changes that item only, CRLF included', () => {
+  const file = join(tmp(), 'TODO.md');
+  for (const eol of ['\n', '\r\n']) {
+    writeFileSync(file, TODO.replaceAll('\n', eol));
+    assert.equal(markItem(file, 'T1', 'done', { Result: 'fine\nreally' }), true);
+    const want = TODO.replace('[ ] T1', '[x] T1').replace('  More about T1.\n', '  More about T1.\n  - Result: fine really\n');
+    assert.equal(readFileSync(file, 'utf8'), want.replaceAll('\n', eol));
+    markItem(file, 'T1', 'done', { Result: 'again' });
+    assert.equal(readFileSync(file, 'utf8').match(/Result:/g).length, 1, 'a field is replaced, not repeated');
+  }
+  assert.equal(markItem(file, 'T7', 'done'), false);
+});
+
+test('todo: a file named in a message is found only when it exists', () => {
+  const dir = tmp();
+  assert.equal(todoFileIn('create a TODO.md', dir), null);
+  writeFileSync(join(dir, 'TODO.md'), '');
+  for (const s of ['do T3 of TODO.md', 'see `todo.md`, please', './TODO.md']) assert.equal(todoFileIn(s, dir), join(dir, 'TODO.md'), s);
+  for (const s of ['my todo list', 'TODO.mdx', 'sub/TODO.md']) assert.equal(todoFileIn(s, dir), null, s);
+});
+
+test('todo run: passes the step limit, pushes on, and stops for a decision', async (t) => {
+  const work = { bash: { command: 'true' } };
+  const app = await todoApp(t, [
+    work, work, { text: 'I will do that next.' }, work,
+    status({ status: 'step_done', item: 'T1', summary: 'built' }), work,
+    status({ status: 'needs_decision', item: 'T2', question: 'Tiles or bands?', options: ['tiles', 'bands'] }),
+    work, status({ status: 'step_done', item: 'T2', summary: 'tiles' }), status({ status: 'finished' }),
+    { text: 'normal again' },
+  ]);
+  await app.onSubmit('work through TODO.md');
+  assert.equal(app.requests.length, 7, 'beyond maxSteps, and stopped at the question');
+  const [first] = app.requests;
+  assert.ok(first.tools.some((x) => x.function.name === 'task_status'));
+  assert.match(first.messages[0].content, /TODO run is active[\s\S]*TODO\.md format/);
+  assert.match(lastContent(app.requests[3]), /still active/, 'a bare reply is sent back to work');
+  assert.match(lastContent(app.requests[5]), /T1 is updated[\s\S]*Next item[\s\S]*T2: Second/);
+  assert.ok(app.said(/decision needed for T2: Tiles or bands/));
+  assert.match(readFileSync(app.file, 'utf8'), /\[x\] T1[\s\S]*Result: built[\s\S]*\[\?\] T2[\s\S]*Options: A\) tiles B\) bands/);
+
+  await app.onSubmit('tiles');
+  assert.equal(app.requests.length, 10);
+  assert.match(readFileSync(app.file, 'utf8'), /\[x\] T2/);
+  assert.equal(app.todo, null);
+  await app.onSubmit('thanks');
+  assert.ok(!app.requests[10].tools.some((x) => x.function.name === 'task_status'), 'the tool is gone after the run');
+});
+
+test('todo run: a model that only talks is stopped, and Esc ends the run', async (t) => {
+  const chat = { text: 'thinking about it' };
+  const [talker, esc] = await Promise.all([
+    todoApp(t, [chat, chat, chat, chat]), todoApp(t, ['hang']),
+  ]);
+  await talker.onSubmit('do TODO.md');
+  assert.equal(talker.requests.length, 3);
+  assert.ok(talker.said(/without any work/) && !talker.todo);
+  const run = esc.onSubmit('do TODO.md');
+  await until(() => esc.requests.length === 1, 'the request');
+  esc.abort.abort();
+  await run;
+  assert.equal(esc.todo, null);
+});
+
+test('todo run: typed messages join the next step; jobs wake it without limit', async (t) => {
+  const app = await todoApp(t, [
+    { bash: { command: 'sleep 0.5; echo BUILT', background: true } },
+    status({ status: 'waiting_for_job' }),
+    status({ status: 'finished' }),
+  ], { jobWakeLimit: 0 });
+  app.queuedInputs = ['use metres'];
+  await app.onSubmit('do TODO.md');
+  assert.match(lastContent(app.requests[0]), /use metres/);
+  assert.equal(app.requests.length, 2, 'waiting for the job');
+  await until(() => app.requests.length === 3 && app.idle(), 'the wake-up');
+  assert.match(lastContent(app.requests[2]), /BUILT/);
+  assert.equal(app.todo, null);
+});
+
+test('todo run: plan mode never writes the file', async (t) => {
+  const app = await todoApp(t, [status({ status: 'step_done', item: 'T1', summary: 'x' }), status({ status: 'finished' })]);
+  app.policy = new Policy({ mode: 'plan', rules: [], cwd: app.cwd, interactive: true });
+  await app.onSubmit('look at TODO.md');
+  assert.equal(readFileSync(app.file, 'utf8'), TODO);
+});
+
+// --- conversion to the format -----------------------------------------------
+
+const OLD = '# Plans\n\n* [ ] import the tiles quickly\n* [x] export worked in March\n\nRemember the projection offset.\n';
+const NEW = `# TODO
+
+- [ ] T1: import the tiles quickly
+  - Goal: import the tiles quickly
+  - Done when: to be defined
+- [x] T2: export worked in March
+
+Remember the projection offset.
+`;
+const write = (content) => ({ tool: 'write', raw: JSON.stringify({ path: 'TODO.md', content }) });
+const finished = status({ status: 'finished' });
+async function oldApp(t, replies) {
+  const app = await todoApp(t, replies);
+  writeFileSync(app.file, OLD);
+  app.messages = [{ role: 'user', content: 'before' }];
+  return app;
+}
+
+test('convert: mistakes go back to the model, then the original request runs', async (t) => {
+  assert.deepEqual(lostLines(OLD, NEW).map((l) => l.trim()), ['# Plans']);
+  const good = NEW.replace('# TODO', '# TODO\n\n## Plans');
+  const app = await oldApp(t, [
+    write(good.replace('T1: ', '').replace('Remember the projection offset.', '')), finished, write(good), finished,
+    finished,
+  ]);
+  await app.onSubmit('do T1 of TODO.md');
+  const answer = lastContent(app.requests[2]);
+  assert.match(answer, /Not finished yet[\s\S]*line 5:[\s\S]*Remember the projection offset/);
+  assert.equal(readFileSync(app.file, 'utf8'), good);
+  assert.deepEqual(app.requests[4].messages.slice(1).map((m) => m.content), ['before', 'do T1 of TODO.md'],
+    'the conversion stays out of the conversation');
+});
+
+test('convert: a failure restores the file and falls back to an ordinary request', async (t) => {
+  const junk = write('# TODO\n');
+  const answer = { text: 'answered without a run' };
+  const [bad, dead] = await Promise.all([
+    oldApp(t, [junk, finished, junk, finished, junk, finished, junk, finished, answer, answer]),
+    oldApp(t, [junk, 'drop', 'drop', 'drop', answer]),
+  ]);
+  await Promise.all([bad.onSubmit('do TODO.md'), dead.onSubmit('do TODO.md')]);
+  for (const app of [bad, dead]) {
+    assert.equal(readFileSync(app.file, 'utf8'), OLD);
+    assert.ok(app.said(/conversion failed.*back to its original text/));
+    assert.deepEqual(app.messages.map((m) => m.content), ['before', 'do TODO.md', answer.text]);
+    assert.ok(!app.requests.at(-1).tools.some((x) => x.function.name === 'task_status'), 'no run');
+    assert.ok(!app.todo && !app.converting);
+  }
+  assert.equal(bad.requests.length, 9, 'three corrections, no more');
+  await bad.onSubmit('and TODO.md again');
+  assert.equal(bad.requests.length, 10, 'the same text is not tried twice');
+  assert.ok(bad.said(/could not be converted before/));
+  assert.equal(existsSync(join(dead.backupDir, 'failed')), false, 'a lost connection is not held against the file');
+});
+
+test('convert: Esc restores the file and sends nothing', async (t) => {
+  const app = await oldApp(t, [write('half'), 'hang']);
+  const turn = app.onSubmit('do TODO.md');
+  await until(() => app.requests.length === 2, 'the request');
+  app.abort.abort();
+  await turn;
+  assert.equal(readFileSync(app.file, 'utf8'), OLD);
+  assert.deepEqual(app.messages.map((m) => m.content), ['before']);
+  assert.equal(app.requests.length, 2);
+  assert.ok(app.said(/conversion stopped/) && !app.todo && !app.converting);
+});
+
+test('convert: never in plan mode, and never for a file that follows the format', async (t) => {
+  const [plan, fine] = await Promise.all([oldApp(t, [{ text: 'here is what it says' }]), todoApp(t, [])]);
+  plan.policy = new Policy({ mode: 'plan', rules: [], cwd: plan.cwd, interactive: true });
+  await plan.onSubmit('explain TODO.md');
+  assert.equal(plan.requests.length, 1, 'answered as an ordinary question');
+  assert.equal(readFileSync(plan.file, 'utf8'), OLD);
+  assert.equal(await fine.convertTodo(fine.file), 'ready');
+  assert.equal(fine.requests.length, 0);
 });

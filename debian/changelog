@@ -1,3 +1,28 @@
+lacli (0.2.12) unstable; urgency=medium
+
+  * A TODO.md that does not follow the format is converted by the model when
+    LaCLI starts in its folder, or before a run on it. LaCLI keeps the
+    original, checks the format and that no text was lost, sends mistakes back,
+    and restores the original when the conversion fails. The file is then used
+    as an ordinary file, without a TODO run.
+  * Only the one format is supported by the rest of the code.
+  * maxSteps is 50 by default (was 24).
+
+ -- Yann Chemin <yann.chemin@example.com>  Wed, 30 Dec 2026 10:06:22 +0100
+
+lacli (0.2.11) unstable; urgency=medium
+
+  * TODO runs. A message that names an existing TODO.md, or /todo, starts a
+    run without step limit. The model signals with the new task_status tool
+    that an item is done, that a human must decide, or that all is finished;
+    until then a reply without work sends it back to the task.
+  * A fixed TODO.md format: numbered items with states, Goal and Done when.
+    LaCLI writes states, results and questions into the file itself.
+    /todo new, check, convert and stop.
+  * During a run, messages typed by the user reach the model at the next step.
+
+ -- Yann Chemin <yann.chemin@example.com>  Wed, 30 Dec 2026 10:02:41 +0100
+
 lacli (0.2.10) unstable; urgency=medium
 
   * "writes" in config.json works: folders listed there are open for writing.
