@@ -836,17 +836,23 @@ export class Policy {
     //    instruction, not a default, and is left standing.
     const byUser = base.rules.some((r) => r && this.rules.includes(r));
     const risk = effect === 'ask' && this.mode.risk ? this.riskIn(action, request) : null;
+    // What the user wants to be asked about. Only their own "always" settles it:
+    // not the read-only classifier, not an open folder, not the mode.
+    let asked = effect === 'ask'
+      ? resources.filter((_, i) => base.rules[i]?.effect === 'ask' && this.rules.includes(base.rules[i])) : [];
+    if (asked.length) reason = 'your rules say to ask';
     if (effect === 'ask') {
       if (this.grants) {
         // A grant for the whole machine ("rm *", from before grants belonged
         // to a project) never meant this particular risk.
         const rules = this.grants.rules(this.cwd).filter((g) => !risk || g.project);
-        const granted = resources.every((res) => rules.some(
+        const granted = (res) => rules.some(
           (g) => g.effect === 'allow' && match(action, g.action) && match(res, g.resource),
-        ));
-        if (granted) { effect = 'allow'; reason = 'remembered'; }
+        );
+        asked = asked.filter((res) => !granted(res));
+        if (resources.every(granted)) { effect = 'allow'; reason = 'remembered'; }
       }
-      if (effect === 'ask' && this.mode.infer && inferredAllow(action, args, this.cwd, request)) {
+      if (effect === 'ask' && !asked.length && this.mode.infer && inferredAllow(action, args, this.cwd, request)) {
         effect = 'allow';
         reason = 'read-only';
       }
@@ -863,7 +869,7 @@ export class Policy {
     //     never overrides the risk floor below.
     let covered = null;
     const folderTool = action === 'write' || action === 'edit';
-    if (effect === 'ask' && folderTool && request.target && this.usesFolders()) {
+    if (effect === 'ask' && !asked.length && folderTool && request.target && this.usesFolders()) {
       const folders = this.folders();
       if (folders.length && folderCoversPath(folders, request.target)) {
         effect = 'allow';
@@ -886,7 +892,9 @@ export class Policy {
     }
 
     // 4. a mode that never leaves an ask standing (plan: proposes, does not do).
-    if (effect === 'ask' && this.mode.noAsk) {
+    //    Looking at something the user wants to be asked about is no change: ask.
+    const look = asked.length && inferredAllow(action, args, this.cwd, request) && !folderTool;
+    if (effect === 'ask' && this.mode.noAsk && !look) {
       effect = 'deny';
       required = false;
       reason = reason && reason !== 'read-only' ? reason : `${this.mode.label} mode does not change things`;
@@ -916,6 +924,11 @@ export class Policy {
     //  A yes to one path elsewhere is a yes to that command, not to `cp *`.
     const exact = risk && action === 'bash' && /outside the project|only the shell|whole project|\.git/.test(risk);
     if (exact) save = resources.some((r) => /[*?]/.test(r)) ? [] : resources;
+    // Reading commands carry no pattern of their own, since nobody asks for them.
+    if (action === 'bash' && asked.length && !exact && !opaque) {
+      const more = asked.map((r) => commandSavePattern(r));
+      save = more.every(Boolean) ? [...new Set([...save, ...more])] : [];
+    }
     const canSave = !opaque && !required && save.length > 0 && effect === 'ask';
     // A write also offers the folder it sits in: saying yes to src/app.js
     // usually means "and the rest of src", and /writes is the same promise

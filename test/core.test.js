@@ -1234,6 +1234,31 @@ test('rules: both the friendly object form and the verbose array are accepted', 
   assert.deepEqual(expandPermissions([{ resource: 'x', effect: 'bogus' }]), [], 'unknown effect dropped');
 });
 
+test('rules: an ask in the config is asked, whatever else would allow the call', () => {
+  const rules = expandPermissions({ read: { 'secret/*': 'ask' }, grep: { 'secret*': 'ask' }, edit: { 'src/*': 'ask' }, bash: { 'git log *': 'ask', 'make *': 'ask' } });
+  const grants = { list: [], rules() { return this.list; }, folders: () => [] };
+  const p = (mode, more = {}) => pol(mode, { rules, grants, interactive: true, ...more });
+  const closed = [['read', { path: 'secret/a' }], ['grep', { pattern: 'x', path: 'secret' }], ['bash', { command: 'git log -3' }], ['bash', { command: 'ls; git log -3' }]];
+  const open = [['read', { path: 'a' }], ['grep', { pattern: 'x' }], ['bash', { command: 'git status; ls' }]];
+  for (const mode of ['guarded', 'auto', 'plan', 'ask']) {
+    for (const [a, g] of closed) assert.equal(p(mode).decide(a, g).effect, 'ask', `${mode} ${a} ${JSON.stringify(g)}`);
+    if (mode !== 'ask') for (const [a, g] of open) assert.equal(p(mode).decide(a, g).effect, 'allow', `${mode} ${a}`);
+  }
+  for (const mode of ['guarded', 'auto']) {
+    const withFolder = p(mode, { configWriteFolders: [process.cwd()] });
+    assert.equal(withFolder.decide('edit', { path: 'src/a.js' }).effect, 'ask', 'an open folder does not answer for the user');
+    assert.equal(withFolder.decide('edit', { path: 'lib/a.js' }).effect, 'allow');
+    assert.equal(p(mode, { interactive: false }).decide('read', { path: 'secret/a' }).effect, 'deny', 'nobody there');
+  }
+  assert.equal(p('plan').decide('edit', { path: 'src/a.js' }).effect, 'deny');
+  assert.equal(p('plan').decide('bash', { command: 'make all' }).effect, 'deny', 'plan mode still changes nothing');
+  // "Always" is offered, and holds afterwards.
+  const d = p('guarded').decide('bash', { command: 'ls; git log -3' });
+  assert.ok(d.save.length && /your rules/.test(d.reason), JSON.stringify(d));
+  grants.list = d.save.map((resource) => ({ action: 'bash', resource, effect: 'allow', project: process.cwd() }));
+  for (const mode of ['guarded', 'auto']) assert.equal(p(mode).decide('bash', { command: 'ls; git log -3' }).effect, 'allow', mode);
+});
+
 test('rules: a config deny is never undone by a remembered grant or the classifier', () => {
   const grants = new Grants(MEM());
   grants.add('bash', ['npm *']);

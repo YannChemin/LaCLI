@@ -100,7 +100,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.6_all.deb
+sudo dpkg -i dist/lacli_0.3.7_all.deb
 lacli
 ```
 
@@ -301,6 +301,15 @@ also matches the bare prefix, so `git status *` covers plain `git status`. A
 compound command is judged one subcommand at a time: `ls && rm -rf build` is
 asked about as `rm`, not as `ls`. A denial that covers a whole tool removes it
 from what the model is offered at all, so it does not keep reaching for it.
+
+An `ask` you write is always asked, also for reading, in open folders and in `plan` and
+`auto`; only your own "always" answer settles it. So leave `"*": "ask"` out for `bash`
+unless you want to confirm every `ls`: what no rule names is asked about anyway when it
+changes something.
+
+Each rule holds for one tool. `"read": { "secret/*": "deny" }` closes the `read` tool, but
+`grep` and a shell command such as `cat secret/key` can still show the file. Rules are no
+protection for secrets: keep those out of reach of the account LaCLI runs in.
 
 ### Grants
 
@@ -670,7 +679,7 @@ for it ("use explore to find out where …"). Up to three helpers run side by si
 
 - A helper can only look: `read`, `grep`, `glob`, shell commands that are known to read only,
   and the read-only MCP tools. No mode and no rule gives it more, and it never asks.
-  Files that your [rules](#rules) deny, or want to be asked about, are closed to it.
+  Calls that your [rules](#rules) deny, or want to be asked about, are refused.
 - It costs extra requests, which count in the token number of the status line. It stops
   after 30 steps and reports what it has.
 - `/details` shows what it looked at. `Esc` stops it.

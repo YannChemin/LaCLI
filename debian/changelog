@@ -1,3 +1,11 @@
+lacli (0.3.7) unstable; urgency=medium
+
+  * An "ask" rule in the config is always asked: for reading, in open folders
+    and in plan and auto mode too. It was skipped there before.
+  * The manual says what a rule does not cover: each holds for one tool.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 11:45:38 +0100
+
 lacli (0.3.6) unstable; urgency=medium
 
   * New tool "explore": read-only helpers that search and read in a
