@@ -95,6 +95,11 @@ export function buildCommands(app) {
       run: () => app.cmdUndo(),
     },
     {
+      name: 'redo',
+      description: 'do again what /undo took back',
+      run: () => app.cmdUndo(true),
+    },
+    {
       name: 'todo',
       description: 'work through TODO.md until it is done or needs you  [/todo <request>|new|check|convert|stop]',
       run: (args) => app.cmdTodo(args),

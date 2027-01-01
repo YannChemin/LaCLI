@@ -36,7 +36,12 @@ src/panels.js           help, model, provider, theme, copy, undo and the like
 src/cli.js            parseArgs, startApp
 src/headless.js       lacli -p: PlainRenderer and exit status
 src/risk.js           shell reader and riskOf(): what `auto` must ask about
-src/undo.js           /undo for write and edit
+src/undo.js           /undo and /redo. Per file the state before and after the agent's changes,
+                      as git blob id and mode. What no longer looks as the agent left it is
+                      never written or removed
+src/snapshot.js       before/after of bash and mcp_call in a private git store per session
+                      (capture, diff, read). It must never write to the project's repository,
+                      and a failure turns it off but never stops the command
 src/check.js          errors in a file right after write or edit changed it. Parses only:
                       it runs without approval, so never add a check that executes code
 src/instructions.js   AGENTS.md / CLAUDE.md into the system prompt
@@ -77,6 +82,7 @@ test/jobs.test.js     jobs, wake-ups and turn endings, against a scripted fake
 test/goal.test.js     risk, goals, questions, plans, context, undo, headless
 test/providers.test.js  caching, thinking, limits and refused fields per provider
 test/edit.test.js     replaceOnce (line endings, literal text) and the checks
+test/undo.test.js     snapshots, /undo and /redo on real folders
 test/fake.js          the scripted model server and an App without a screen
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen

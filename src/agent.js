@@ -54,6 +54,9 @@ const PRESENT_PLAN_DEF = {
   },
 };
 
+/** Tools that can change files nobody names. */
+const COMMANDS = new Set(['bash', 'mcp_call']);
+
 /** Optional parts of a request, in words (OPTIONAL in src/llm.js). */
 const REFUSED = {
   history: 'earlier reasoning back', effort: 'an effort setting', thinking: 'a thinking setting',
@@ -558,11 +561,13 @@ export const Agent = (Base) => class extends Base {
 
       const waived = this.policy.lastWaived;
       if (name === 'write' || name === 'edit') this.undo?.keep(this.cwd, args?.path, this.goal);
+      const before = COMMANDS.has(name) ? await this.snapshot() : null;
       const output = await runTool(name, tc.function.arguments, {
         cwd: this.cwd, jobs: this.jobs, signal: this.abort?.signal, goal: this.goal, epoch: this.jobEpoch,
         writeFolders: this.policy.folders(), approved: true, editChecks: this.cfg.editChecks,
       });
-      if (name === 'write' || name === 'edit') this.undo?.written(this.cwd, args?.path);
+      if (name === 'write' || name === 'edit') this.undo?.written();
+      if (before) await this.noteChanges(before);
       this.updateStatus();
       const shown = output.length > 600 ? output.slice(0, 600) + '\n…' : output;
       const lines = toolOutputLines(output, this.palette);
@@ -586,6 +591,22 @@ export const Agent = (Base) => class extends Base {
     if (signal === 'review') return this.review();
     if (!signal && this.run?.idle >= MAX_IDLE_REPLIES) return this.keepGoing();
     return signal || 'continue';
+  }
+
+  /** The project before or after a command, for /undo. */
+  async snapshot() {
+    const state = await this.snapshots?.capture();
+    if (this.snapshots?.off && !this.snapshotsOffSaid) {
+      this.snapshotsOffSaid = true;
+      this.renderer.appendText(paint('dim', `  /undo covers only the write and edit tools here: ${this.snapshots.off}`, this.palette));
+    }
+    return state ?? null;
+  }
+
+  async noteChanges(before) {
+    const after = await this.snapshot();
+    if (!after) return;
+    try { this.undo.command(await this.snapshots.diff(before, after), this.goal); } catch { /* then /undo does not know of it */ }
   }
 
   /** What a refusal tells the model, with the user's own words if there are any. */

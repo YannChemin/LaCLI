@@ -313,18 +313,32 @@ export const Panels = (Base) => class extends Base {
     say('dim', `effort: ${this.cfg.effort || 'default of the provider'}`);
   }
 
-  /** /undo: put back what the last message changed through write and edit. */
-  cmdUndo() {
+  /** /undo and /redo: take back what the last message changed, or do it again. */
+  cmdUndo(redo = false) {
     const p = this.palette;
-    const res = this.undo.back();
-    if (!res) { this.renderer.appendText(paint('dim', '  nothing to undo (changes made by shell commands are not tracked)', p)); return; }
-    const lines = [paint('accent2', `  undone: ${res.label.split('\n')[0].slice(0, 100)}`, p)];
-    for (const f of res.restored) lines.push(paint('dim', `    restored ${f}`, p));
-    for (const f of res.removed) lines.push(paint('dim', `    removed ${f}`, p));
-    for (const f of res.skipped) lines.push(paint('warn', `    left alone, it changed since: ${f}`, p));
-    this.renderer.append(lines);
+    const res = redo ? this.undo.forward() : this.undo.back();
+    if (!res) {
+      const off = this.snapshots && !this.snapshots.off ? '' : ' (changes made by shell commands are not tracked here)';
+      this.renderer.appendText(paint('dim', `  nothing to ${redo ? 'redo' : `undo${off}`}`, p));
+      return;
+    }
+    const lines = [paint('accent2', `  ${redo ? 'done again' : 'undone'}: ${res.label.split('\n')[0].slice(0, 100)}`, p)];
+    const list = (role, what, files) => {
+      for (const f of files.slice(0, 20)) lines.push(paint(role, `    ${what} ${f}`, p));
+      if (files.length > 20) lines.push(paint(role, `    ${what} ${files.length - 20} more`, p));
+    };
+    list('dim', 'restored', res.restored);
+    list('dim', 'removed', res.removed);
+    list('warn', 'left alone, something else changed it too:', res.skipped);
+    list('warn', 'left alone, too large to keep a copy:', res.missed);
     const back = [...res.restored, ...res.removed];
-    if (back.length) this.addNote(`[Automatic message from LaCLI] The user undid your changes to: ${back.join(', ')}. These files are as they were before.`);
+    if (back.length && !redo) lines.push(paint('dim', '    /redo brings the changes back', p));
+    this.renderer.append(lines);
+    if (!back.length) return;
+    const some = `${back.slice(0, 50).join(', ')}${back.length > 50 ? ` and ${back.length - 50} more` : ''}`;
+    this.addNote(redo
+      ? `[Automatic message from LaCLI] The user brought your changes back that they had undone: ${some}.`
+      : `[Automatic message from LaCLI] The user undid your changes to: ${some}. These files are as they were before.`);
   }
 
   async cmdCopy() {

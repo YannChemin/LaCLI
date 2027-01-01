@@ -215,6 +215,8 @@ export class Config {
     // Look at each file the model has changed (src/check.js): true, false, or
     // commands by extension.
     this.editChecks = this.file.editChecks ?? true;
+    // /undo covers shell commands too (src/snapshot.js).
+    this.snapshots = this.file.snapshots !== false;
     // Bell and desktop notification when LaCLI needs the user or is done.
     this.notify = this.file.notify !== false;
     // AGENTS.md / CLAUDE.md of the project go into the system prompt.

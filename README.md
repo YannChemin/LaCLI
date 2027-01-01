@@ -68,7 +68,9 @@ That's the whole interface.
   full, LaCLI removes old tool output and, if that is not enough, replaces the
   older conversation by a handover. See
   [Context window](#context-window--auto-compact).
-- **Undo** — `/undo` puts back the files changed since your last message.
+- **Undo** — `/undo` puts back the files changed since your last message, also
+  those that shell commands changed, and `/redo` brings the changes back. See
+  [Undo](#undo).
 - **Project instructions** — `AGENTS.md` (or `CLAUDE.md`) is read at the start.
 - **Headless** — `lacli -p "…"` for scripts and cron.
 - **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
@@ -95,7 +97,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.4_all.deb
+sudo dpkg -i dist/lacli_0.3.5_all.deb
 lacli
 ```
 
@@ -147,7 +149,8 @@ startup.
 | `/compact [<what to keep>\|on\|off\|status]` | replace the older conversation by a handover now, or set the habit |
 | `/goal <objective> [--check <command>]` | work unattended until the objective is met; also `/goal pause`, `resume`, `clear` |
 | `/todo [<request>\|new\|check\|convert\|stop]` | work through `TODO.md` until it is finished or needs you |
-| `/undo` | put back the files changed since your last message (`write` and `edit` only, not shell commands) |
+| `/undo` | put back the files changed since your last message, see [Undo](#undo) |
+| `/redo` | do again what `/undo` took back |
 | `/jobs [kill <n> \| checkin on\|off]` | list background jobs, stop one, or switch the check-in on silent jobs |
 | `/save` | save transcript to a file |
 | `/mode [plan\|ask\|guarded\|auto\|yolo]` | show or set the approval mode |
@@ -595,6 +598,7 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `effort` | the model's default | `low`, `medium`, `high`, `xhigh` or `max`; saved by `/effort` |
 | `maxOutputTokens` | see above | longest reply, in tokens |
 | `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a run) |
+| `snapshots` | `true` | let `/undo` cover shell commands too, see [Undo](#undo) |
 | `editChecks` | `true` | look for errors in each file the agent changes, see [below](#checks-after-an-edit) |
 | `check` | — | command that must succeed before a run counts as done |
 | `review` | `true` | review the evidence before a run ends |
@@ -652,6 +656,30 @@ Notes:
   and the model id it exposes.
 - Verify reachability first: `curl http://10.42.0.89:11434/v1/models`.
 
+### Undo
+
+Each message of yours is one step, and a whole unattended run is one step too. `/undo` can
+be repeated, up to 20 steps back. It ends with the session.
+
+For shell commands and MCP tools, LaCLI looks at the folder before and after each one. It
+keeps the contents in a git store of its own in `~/.local/share/lacli/snapshots`, readable
+only by you and deleted when LaCLI ends. Your repository is not touched, and the folder
+does not have to be one.
+
+A file that was also changed by something else is left alone and named. But what you save
+**while** a command runs counts as changed by that command; `/redo` brings it back.
+
+Not covered:
+
+- files that `.gitignore` names, `node_modules`, `.venv`, `venv`, `.cache`, `__pycache__`;
+- files over 2 MB (they are named when they changed) and repositories inside the folder;
+- anything outside the folder LaCLI was started in, except through `write` and `edit`;
+- what a background job changes after the command has returned;
+- commits, branches and other things in `.git`: only the files come back.
+
+Snapshots are off, and LaCLI says so, in the home folder, `/` and `/tmp`, without git, and in
+folders with over 50,000 files or 1 GB to keep. `"snapshots": false` turns them off.
+
 ### Checks after an edit
 
 When the agent changes a file with `write` or `edit`, LaCLI parses it and gives an error
@@ -694,7 +722,8 @@ src/runs.js       unattended runs: /goal, /todo, check and review
 src/compaction.js keeping the conversation inside the window
 src/approvals.js  approval prompt, questions, plans, modes
 src/panels.js     the other commands
-src/undo.js       /undo
+src/undo.js       /undo and /redo
+src/snapshot.js   what shell commands changed, for /undo
 src/check.js      look at a file after each change
 src/instructions.js  AGENTS.md / CLAUDE.md
 src/headless.js   lacli -p

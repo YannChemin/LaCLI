@@ -15,6 +15,7 @@ import { PlainRenderer } from './headless.js';
 import { projectNotes } from './instructions.js';
 import { Panels } from './panels.js';
 import { Runs } from './runs.js';
+import { Snapshots, pruneSnapshots } from './snapshot.js';
 import { Undo } from './undo.js';
 import { Terminal, LineEditor } from './terminal.js';
 import { Renderer, renderMarkdown } from './renderer.js';
@@ -32,6 +33,7 @@ export { parseArgs, startApp } from './cli.js';
 export { shrinkForSummary } from './compaction.js';
 
 const SESSIONS_DIR = join(homedir(), '.local', 'share', 'lacli', 'sessions');
+const SNAPSHOTS_DIR = join(homedir(), '.local', 'share', 'lacli', 'snapshots');
 const JOBS_DIR = join(homedir(), '.local', 'share', 'lacli', 'jobs');
 export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
   constructor(opts = {}) {
@@ -93,6 +95,12 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     this.run = null;           // the active run, see src/runs.js
     this.pausedRun = null;     // one that "continue" picks up again
     this.undo = new Undo();
+    // What shell commands change, for /undo. Nobody can type it in `lacli -p`.
+    this.snapshots = null;
+    if (this.cfg.snapshots && !opts.headless) {
+      pruneSnapshots(SNAPSHOTS_DIR);
+      this.snapshots = new Snapshots({ cwd: this.cwd, base: SNAPSHOTS_DIR });
+    }
     this.converting = null;    // set while a TODO.md is brought into the format
     this.usage = { prompt: 0, completion: 0 };
     // Context window bookkeeping (src/context.js). `reported` is what the
@@ -442,6 +450,8 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     this.renderer.append([`${paint('accent', '❯', this.palette, { bold: true })} ${trimmed}`]);
     this.transcriptLog.push({ role: 'user', text: trimmed });
     this.undo?.begin(trimmed);
+    // The first one reads the whole folder: start now, the model needs time too.
+    if (this.snapshots && !this.snapshots.dir) this.snapshots.capture();
     this.autoWakes = 0;
     this.wakePaused = false;
     if (resumed) {
