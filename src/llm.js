@@ -4,10 +4,11 @@
 // ---------------------------------------------------------------------------
 
 export class LLMError extends Error {
-  constructor(message, { status, body, retryable = false } = {}) {
+  constructor(message, { status, body, retryable = false, retryAfter } = {}) {
     super(message);
     this.status = status;
     this.body = body;
+    this.retryAfterMs = Number(retryAfter) > 0 ? Math.min(Number(retryAfter), 600) * 1000 : 0;
     this.retryable = retryable; // the connection failed, not the request
   }
 }
@@ -66,7 +67,7 @@ async function* streamOpenAI(cfg, { messages, tools, signal, onData }) {
   });
 
   if (!res.ok) {
-    throw new LLMError(`HTTP ${res.status}: ${await readError(res)}`, { status: res.status });
+    throw new LLMError(`HTTP ${res.status}: ${await readError(res)}`, { status: res.status, retryAfter: res.headers.get('retry-after') });
   }
 
   // Accumulators for tool-call assembly across deltas.
@@ -159,7 +160,7 @@ async function* streamAnthropic(cfg, { messages, tools, signal, onData }) {
   });
 
   if (!res.ok) {
-    throw new LLMError(`HTTP ${res.status}: ${await readError(res)}`, { status: res.status });
+    throw new LLMError(`HTTP ${res.status}: ${await readError(res)}`, { status: res.status, retryAfter: res.headers.get('retry-after') });
   }
 
   let currentTool = null;

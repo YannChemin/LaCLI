@@ -46,7 +46,7 @@ export function buildCommands(app) {
     },
     {
       name: 'compact',
-      description: 'summarize conversation history  [/compact on|off]',
+      description: 'replace the older conversation by a handover  [/compact <what to keep>|on|off]',
       run: (args) => app.cmdCompact(args),
     },
     {
@@ -78,6 +78,16 @@ export function buildCommands(app) {
       name: 'approve',
       description: 'toggle auto-approve of tool actions (shorthand for /mode auto; Ctrl+A accepts everything)',
       run: () => app.cmdApprove(),
+    },
+    {
+      name: 'goal',
+      description: 'work unattended until an objective is met  [/goal <objective> [--check <command>]|pause|resume|clear]',
+      run: (args) => app.cmdGoal(args),
+    },
+    {
+      name: 'undo',
+      description: 'put back the files changed since your last message',
+      run: () => app.cmdUndo(),
     },
     {
       name: 'todo',

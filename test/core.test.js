@@ -15,7 +15,7 @@ import { Policy, Grants, grantsStore, MODES, modeNamed, match as wildcardMatch, 
 import { commandSegments } from '../src/approval.js';
 import {
   estimateTokens, contextWindowFor, contextLimitFromError, isContextOverflow,
-  shouldCompact, formatTokens, DEFAULT_CONTEXT,
+  shouldCompact, formatTokens,
 } from '../src/context.js';
 
 // --- helpers ----------------------------------------------------------------
@@ -509,7 +509,7 @@ test('app: a colon line that is not a command still reaches the model', async ()
   app.commandNames = new Set(buildCommands(app).map((c) => c.name));
   app.commands = buildCommands(app);
   const sent = [];
-  app.agentLoop = async () => { sent.push(app.messages.at(-1)?.content); };
+  app.agentLoop = async () => { sent.push(app.messages.at(-1)?.content); app.messages.push({ role: 'assistant', content: 'ok' }); };
   app.saveSession = () => {};
   app.updateStatus = () => {};
   app.refreshPrompt = () => {};
@@ -521,7 +521,7 @@ test('app: a colon line that is not a command still reaches the model', async ()
   app.cmdCwd = () => { cwdRuns += 1; };
   await app.onSubmit(':cwd');
   assert.equal(cwdRuns, 1);
-  assert.equal(app.messages.length, 2, 'the command added nothing to the conversation');
+  assert.equal(app.messages.length, 4, 'the command added nothing to the conversation');
 });
 
 test('tools: read/write/edit/grep roundtrip in a temp dir', async () => {
@@ -866,7 +866,7 @@ test('approval: busy indicator says "asking" while waiting for a decision', asyn
   assert.equal(app.awaitingApproval, true, 'authorization is modal');
   const screen = () => term.grid.map((row) => row.join('')).join('\n');
   assert.ok(screen().includes('asking'), 'busy line shows asking');
-  assert.ok(screen().includes('[y/a/n/s]'), 'confirmation prompt offers always');
+  assert.ok(screen().includes('[y/a/n/t/s]'), 'confirmation prompt offers always');
   assert.ok(screen().includes('waiting for approval'), 'prompt entry shows disabled');
   // Keys during the modal do not reach the prompt and do not answer.
   term._listener({ key: 'chars', text: 'junk' });
@@ -898,11 +898,11 @@ test('approval: `a` at the prompt grants always and writes the rule down', async
   const args = { command: 'git push origin main' };
   const pending = app.confirmTool('bash', 'bash git push origin main', args);
   const screen = () => term.grid.map((row) => row.join('')).join('\n');
-  assert.ok(screen().includes('a → always: git push *'), 'the answer shows what it would grant');
+  assert.ok(screen().includes('a → always in this project: git push *'), 'the answer shows what it would grant');
   term._listener({ key: 'char', char: 'a' });
   assert.equal(await pending, true);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).permissions,
-    [{ action: 'bash', resource: 'git push *', effect: 'allow' }]);
+    [{ action: 'bash', resource: 'git push *', effect: 'allow', project: app.cwd }]);
   assert.equal(app.policy.decide('bash', args).effect, 'allow', 'settled from then on');
 });
 
@@ -936,14 +936,14 @@ test('approval: a blank line takes the mode default — yes in ask, no elsewhere
   asking.policy = testPolicy('ask');
   const yesByDefault = asking.confirmTool('read', 'read src/app.js', { path: 'src/app.js' });
   const screen1 = term.grid.map((row) => row.join('')).join('\n');
-  assert.ok(screen1.includes('[Y/a/n/s]'), 'ask mode shows the yes default: '
+  assert.ok(screen1.includes('[Y/a/n/t/s]'), 'ask mode shows the yes default: '
     + screen1.split('\n').filter((l) => l.includes('allow')).join('|'));
   term._listener({ key: 'enter' });
   assert.equal(await yesByDefault, true, 'Enter accepts in ask mode');
 
   const guarded = makeRunningApp(App, term, r);
   const noByDefault = guarded.confirmTool('bash', 'bash git push', { command: 'git push' });
-  assert.ok(term.grid.map((row) => row.join('')).join('\n').includes('[y/a/n/s]'), 'guarded defaults to no');
+  assert.ok(term.grid.map((row) => row.join('')).join('\n').includes('[y/a/n/t/s]'), 'guarded defaults to no');
   term._listener({ key: 'enter' });
   assert.equal(await noByDefault, false, 'Enter declines in guarded mode');
 });
@@ -956,7 +956,7 @@ test('approval: the risk floor shows why, and offers no always answer', async ()
   app.policy = testPolicy('auto');
   const pending = app.confirmTool('bash', 'bash sudo rm -rf /', { command: 'sudo rm -rf /' });
   const screen = term.grid.map((row) => row.join('')).join('\n');
-  assert.ok(screen.includes('[y/N]'), 'no a offered for a flagged command');
+  assert.ok(screen.includes('[y/N/t]'), 'no a offered for a flagged command');
   assert.ok(screen.includes('delete of a home or root path'), 'says what it spotted: ' + screen);
   term._listener({ key: 'char', char: 'y' });
   assert.equal(await pending, true, 'an explicit yes is still accepted');
@@ -998,13 +998,14 @@ test('approval: queued input runs after the current loop finishes', async () => 
   app.repairToolCalls = () => {};
   const submitted = [];
   app.onSubmit = async (text) => { submitted.push(text); };
-  app.queuedInputs = ['first queued', 'second queued'];
+  app.queuedInputs = ['use metres', '/theme', '/model'];
   await app.agentLoop();
   assert.equal(app.running, false);
-  assert.deepEqual(submitted, [], 'nothing submitted mid-loop');
+  assert.match(app.messages.at(-1).content, /use metres/, 'a message joins the step that comes next');
+  assert.deepEqual(submitted, [], 'commands are not submitted mid-loop');
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(submitted, ['first queued'], 'queue drains after the loop');
-  assert.deepEqual(app.queuedInputs, ['second queued']);
+  assert.deepEqual(submitted, ['/theme'], 'they drain after the loop');
+  assert.deepEqual(app.queuedInputs, ['/model']);
 });
 
 // --- cross-agent resume -----------------------------------------------------
@@ -1330,7 +1331,8 @@ test('policy: one resource per subcommand, with a prefix that names what it does
   const cmd = 'git status && docker ps -a';
   const req = requestFor('bash', { command: cmd }, '/home/yann/dev/LaCLI');
   assert.deepEqual(req.resources, ['git status', 'docker ps -a'], 'one resource per subcommand');
-  assert.deepEqual(req.save, ['git status *', 'docker ps *']);
+  assert.deepEqual(req.save, [], 'what is free already needs no grant');
+  assert.deepEqual(requestFor('bash', { command: 'git status && npm test' }, '/home/yann/dev/LaCLI').save, ['npm test *']);
   // Read-only, so it is allowed already and has nothing to remember.
   assert.deepEqual(pol('guarded').decide('bash', { command: cmd }).save, []);
 });
@@ -1350,7 +1352,10 @@ test('policy: what "always" grants is scoped, not global', () => {
     'so answering always there would grant everything: nothing is offered');
   assert.deepEqual(requestFor('mcp_call', { server: 'xerj', tool: 'xerj_search' }, cwd).save, ['xerj:*']);
   // A single-word tool is granted by name, so any flags still match the grant.
-  assert.deepEqual(requestFor('bash', { command: 'ls' }, cwd).save, ['ls *']);
+  assert.deepEqual(requestFor('bash', { command: 'make' }, cwd).save, ['make *']);
+  // For what runs or deletes anything it is given, only the exact command.
+  assert.deepEqual(requestFor('bash', { command: 'python3 x.py' }, cwd).save, ['python3 x.py']);
+  assert.deepEqual(requestFor('bash', { command: 'make && rm *.o' }, cwd).save, [], 'and nothing when one part has no safe pattern');
   assert.equal(wildcardMatch('ls', 'ls *'), true);
   assert.equal(wildcardMatch('ls -la', 'ls *'), true);
 });
@@ -1447,8 +1452,7 @@ test('context: the estimate, the window table, and the number in an error messag
     'four characters per token, rounded up');
   assert.equal(contextWindowFor('gpt-4.1'), 1000000);
   assert.equal(contextWindowFor('claude-sonnet-4-5'), 200000);
-  assert.equal(contextWindowFor('a-model-nobody-has-heard-of'), DEFAULT_CONTEXT,
-    'an unknown model gets an ordinary window, not a generous one');
+  assert.equal(contextWindowFor('a-model-nobody-has-heard-of'), 0, 'unknown is said, not guessed');
 
   // The exact failure the model answers with when a transcript outgrows it.
   const overflow = 'HTTP 400: {"error":{"message":"This model\'s maximum context length is 262144 tokens. '
@@ -1460,8 +1464,8 @@ test('context: the estimate, the window table, and the number in an error messag
   assert.equal(isContextOverflow('HTTP 401: invalid api key'), false);
   assert.equal(isContextOverflow('HTTP 429: rate limit exceeded'), false, 'a limit, but not this kind');
 
-  assert.equal(shouldCompact({ used: 50000, window: 100000, messages: 10 }), true);
-  assert.equal(shouldCompact({ used: 49999, window: 100000, messages: 10 }), false);
+  assert.equal(shouldCompact({ used: 50000, window: 100000, at: 0.5, messages: 10 }), true);
+  assert.equal(shouldCompact({ used: 49999, window: 100000, at: 0.5, messages: 10 }), false);
   assert.equal(shouldCompact({ used: 90000, window: 100000, messages: 2 }), false,
     'two messages is nothing to summarize');
   assert.equal(shouldCompact({ used: 90000, window: 0, messages: 10 }), false);
@@ -1471,10 +1475,13 @@ test('context: the estimate, the window table, and the number in an error messag
   assert.equal(formatTokens(999), '999');
 });
 
-test('context: the window is a guess until the server says otherwise', () => {
+test('context: the window is unknown until the server says it', () => {
   const app = contextApp();
-  assert.equal(app.ctx.window, DEFAULT_CONTEXT);
-  assert.equal(app.ctx.source, 'table');
+  assert.equal(app.ctx.window, 0);
+  assert.equal(app.ctx.source, 'unknown');
+  app.messages = Array.from({ length: 50 }, () => ({ role: 'user', content: 'x'.repeat(20000) }));
+  assert.equal(app.autoCompactDue(), false, 'nothing is thrown away on a guess');
+  app.messages = [];
 
   assert.equal(app.learnWindow(262144), true, 'a new number is worth mentioning');
   assert.equal(app.learnWindow(262144), false, 'the same number twice is not');
@@ -1556,9 +1563,13 @@ test('context: a summary that cannot be made still makes room', async () => {
       { role: 'assistant', content: 'the newest answer' },
     ],
   });
-  const did = await app.compact({ auto: true }); // no provider listening on :9
+  const before = app.messages.length;
+  assert.equal(await app.compact({ auto: true }), false); // no provider listening on :9
+  assert.equal(app.messages.length, before, 'while it still fits, a failed summary costs nothing');
+  const did = await app.compact({ auto: true, overflow: true });
   assert.equal(did, true, 'an over-long session must not stay over-long because the model is unreachable');
-  assert.equal(app.messages.length, 3, 'the old turns are gone');
+  assert.equal(app.messages.length, 2, 'the old turns are gone');
+  assert.match(app.messages[0].content, /the newest question$/, 'two user messages in a row become one');
   assert.match(app.messages[0].content, /trimmed to fit/, 'and the transcript says what happened');
   assert.equal(app.messages.at(-1).content, 'the newest answer', 'the recent tail survives');
   assert.equal(app.ctx.reported, 0, 'the counting restarts with a new transcript');

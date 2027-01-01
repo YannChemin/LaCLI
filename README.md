@@ -27,14 +27,14 @@ That's the whole interface.
   you can select transcript text natively, then press it again to get wheel
   scrolling back.
 - **Typing while the agent runs** — the prompt stays free: keystrokes edit
-  your draft and never touch the running LLM. `enter` queues the line (it is
-  sent right after the current turn), `esc` / `ctrl+c` interrupt. While an
-  approval is waiting, entry is temporarily disabled until the question is
-  answered (`y` `a` `f` `n` `s` or `ctrl+a`); the pending draft is restored
-  afterwards.
-- **TODO runs** — point it at a `TODO.md` and it keeps going, without a step
-  limit, until the work is finished or a design choice needs you. See
-  [TODO runs](#todo-runs).
+  your draft. `enter` hands the line to the agent, which reads it at its next
+  step, so you can correct its course; `esc` / `ctrl+c` interrupt. A draft
+  survives an approval question.
+- **Unattended work** — `/goal all tests pass --check "npm test"` or a `TODO.md`,
+  and LaCLI works until the goal is met and checked, without a question in
+  between. See [Unattended work](#unattended-work).
+- **Plan, then build** — in `plan` mode the agent studies the code, asks about the
+  open choices and presents a plan; one key starts the work.
 - **Background jobs** — slow commands keep running while the agent works or
   rests, and their result wakes it up, so you do not have to type "continue".
   See [Background jobs](#background-jobs).
@@ -49,8 +49,9 @@ That's the whole interface.
   [Approval modes](#approval-modes).
 - **Approval modes** — `plan` (read, never change), `ask` (confirm every
   call), `guarded` (the default: free reads, free in-folder writes, ask for the
-  rest), `auto` (act, but a mutating shell command still wants a human) and
-  `yolo` (nothing ever asks). Rules in `config.json` override the mode, a
+  rest), `auto` (work alone inside the project, ask before what leaves it or
+  cannot be undone) and `yolo` (nothing ever asks). `shift+tab` goes round
+  `guarded`, `auto` and `plan`. Rules in `config.json` override the mode, a
   remembered `always` answer overrides the default, and a short list of
   dangerous commands is never skipped automatically. Policies borrowed from
   [opencode](https://github.com/anomalyco/opencode),
@@ -63,12 +64,13 @@ That's the whole interface.
   type a command prefix and press `tab` to insert it (read `git` subcommands
   complete too). Mutating forms (`rm`, `git push`, `docker rm`, `sed -i`, …)
   still prompt.
-- **Auto-compact** — LaCLI keeps a running idea of how full the model's context
-  window is (from what the server reports, the model table, or your config) and,
-  once the conversation passes half of it, summarizes the old turns into one
-  digest *before* sending the next request, so a long session shrinks into a
-  summary instead of failing with `HTTP 400`. `/context` shows the numbers,
-  `/compact on|off` and `autoCompact` in config set the habit.
+- **Auto-compact** — long sessions go on: shortly before the model's window is
+  full, LaCLI removes old tool output and, if that is not enough, replaces the
+  older conversation by a handover. See
+  [Context window](#context-window--auto-compact).
+- **Undo** — `/undo` puts back the files changed since your last message.
+- **Project instructions** — `AGENTS.md` (or `CLAUDE.md`) is read at the start.
+- **Headless** — `lacli -p "…"` for scripts and cron.
 - **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
   endpoint; switch at any time with `/provider`.
 - **Zero dependencies** — plain Node.js ≥ 18, raw-mode terminal, ANSI
@@ -93,7 +95,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.2.12_all.deb
+sudo dpkg -i dist/lacli_0.3.0_all.deb
 lacli
 ```
 
@@ -110,10 +112,18 @@ lacli --resume opencode    # continue from the latest OpenCode session here
 lacli "explain this repo"  # start with an initial prompt
 lacli --no-resume          # ignore config.autoResume
 lacli --mode plan          # read and inspect, change nothing
-lacli --auto               # act freely, but mutating shell still asks
-lacli --context 262144     # the window your server really has, where the table guesses
+lacli --auto               # work alone inside the project
+lacli --goal "all tests pass" --check "npm test"   # unattended, until it is true
+lacli -p "summarize the last commit"               # answer on stdout, no screen
+git diff | lacli -p "review this"                  # with text from a pipe
+lacli --context 262144     # the window your server really has, if it does not say
 LACLI_THEME=light lacli    # force a theme for this run
 ```
+
+With `-p` nobody can approve anything, so what needs approval is refused; add
+`--auto` to let it change the project, and `--goal` to let it work until done. The
+exit status is 0 when done, 1 after an error, and 2 when a run stopped because it
+needs you.
 
 `-c`, `--continue`, `-r` and `--resume` all look for cached conversations in
 and about the current folder (LaCLI, Vibe, Claude Code, OpenCode, Goose,
@@ -133,8 +143,10 @@ startup.
 | `/zen` | toggle zen mode (hide the status line) |
 | `/theme auto\|dark\|light` | force the color theme |
 | `/context` | how full the model's window is and where the limit came from |
-| `/compact [on\|off\|status]` | summarize and shrink conversation history now, or set the habit |
+| `/compact [<what to keep>\|on\|off\|status]` | replace the older conversation by a handover now, or set the habit |
+| `/goal <objective> [--check <command>]` | work unattended until the objective is met; also `/goal pause`, `resume`, `clear` |
 | `/todo [<request>\|new\|check\|convert\|stop]` | work through `TODO.md` until it is finished or needs you |
+| `/undo` | put back the files changed since your last message (`write` and `edit` only, not shell commands) |
 | `/jobs [kill <n> \| checkin on\|off]` | list background jobs, stop one, or switch the check-in on silent jobs |
 | `/save` | save transcript to a file |
 | `/mode [plan\|ask\|guarded\|auto\|yolo]` | show or set the approval mode |
@@ -160,14 +172,15 @@ is one LaCLI does not know, so it goes to the model as a question.
 | Key | Action |
 |---|---|
 | `enter` | send |
-| `tab` / `shift-tab` | complete `/commands` and greenlisted read-only bash commands |
+| `tab` | complete `/commands` and greenlisted read-only bash commands |
 | `↑` `↓` | history |
 | `ctrl+u` / `ctrl+k` | cut line |
 | `ctrl+y` | copy last answer to clipboard |
 | `ctrl+p` | mouse capture off (select text with the mouse) / back on |
 | `ctrl+t` | roll up / expand tool output details |
-| `enter` (while running) | queue the line; it runs after the current turn (Esc still interrupts) |
-| `y` `a` `f` `n` `s` (while an approval waits) | run once · always remember · open the folder for writing · decline · skip the rest of this answer |
+| `shift+tab` | next mode: `guarded` → `auto` → `plan`, for this session |
+| `enter` (while running) | tell the agent, which reads it at its next step; commands run when it is done |
+| `y` `a` `f` `n` `t` `s` (while an approval waits) | run once · always in this project · open the folder for writing · decline · decline and say what to do instead · skip the rest of this answer |
 | `ctrl+a` | accept everything for this session (also answers a waiting approval); again to go back |
 | `ctrl+l` | redraw |
 | `esc` | interrupt |
@@ -182,10 +195,10 @@ outranks all three.
 
 | Mode | What it does |
 |---|---|
-| `plan` | reads, searches and read-only commands run; anything that changes something is refused without asking, and the model is told to describe the change instead of attempting it |
+| `plan` | reads, searches and read-only commands run; anything that changes something is refused. The model presents a plan, and you start the work with `1` (unattended) or `2` (asking), or type what should be different |
 | `ask` | every tool call is confirmed, reads included — and a blank line means yes |
-| `guarded` | the default: reading and querying free, writes inside the launch folder free, everything else asks |
-| `auto` | acts without asking, except a mutating shell command, which still wants a human |
+| `guarded` | the default: reading and querying free, writes inside the launch folder free, everything else asks, a program LaCLI does not know included |
+| `auto` | works alone inside the project and the temporary folder: edits, builds, tests, deleting build output. Asks before what leaves the project or cannot be taken back, see below |
 | `yolo` | never asks, not even for the floor below; the transcript still records what it stepped over |
 
 `/mode <name>` switches and remembers it. `--mode <name>`, `$LACLI_MODE` and
@@ -195,19 +208,38 @@ accepted as spellings of the same five, and `/approve` still toggles
 `guarded` ↔ `auto` the way it always did (an old `"autoApprove": true` config
 keeps working as `auto`).
 
+### What `auto` asks about
+
+- files outside the project, the temporary folder and the open folders, through
+  links and in shell commands too;
+- git: commits, pushes, tags, merges, rebases, and whatever may discard work that is
+  not committed (`reset`, `clean`, `checkout -- file`, `stash`), or `.git` itself;
+- deleting the whole project, or a path only the shell knows (`rm -rf "$DIR"`);
+- other machines and the network: `ssh`, `rsync` to a host, uploads, publishing a
+  package, `gh`, cloud tools;
+- the system: packages, services, global installs, stopping programs by name.
+
+To allow one of them for good, write a rule, for example
+`"bash": { "git commit *": "allow" }`; an `"ask"` rule works the other way round.
+
+`auto` reads commands, it does not confine them. A script the agent wrote can still
+do anything your account can, so use a container or another account for work you do
+not trust.
+
 ### The prompt
 
 ```
-?  allow bash: git push origin main? [y/a/n/s]
-  a → always: git push *
+?  allow bash: git push origin main? [y/a/n/t/s]
+  a → always in this project: git push *
 ```
 
 | Key | Meaning |
 |---|---|
 | `y` | run this one |
-| `a` | run it, and remember the pattern shown so its family never asks again |
+| `a` | run it, and remember the pattern shown for this project |
 | `f` | run it, and open its folder for writing, which counts in `guarded` mode |
 | `n` | decline this one |
+| `t` | decline it, and type what the agent should do instead |
 | `s` | decline this one and the rest of this answer (the turn keeps going) |
 | `ctrl+a` | run it, and accept everything after it |
 | `enter` | the mode's default: yes in `ask`, no everywhere else |
@@ -222,13 +254,16 @@ identical call in a row. Those two offer no `a` — there is nothing general to
 learn from them. Neither does a command LaCLI cannot summarise (one with
 `$( … )`, a redirection, or an unbalanced quote), because no pattern describes it.
 
+For programs that run or delete whatever they are given (`python3`, `bash`, `rm`,
+`curl`, `xargs`, …) `a` remembers the exact command, not the program.
+
 `a` on a write remembers that one file, not the write tool. `a` on a read or a
 search remembers the folder.
 
 At startup LaCLI also asks once whether the launch folder is open for writing.
 `/writes` shows the open folders and changes them later; `"writes": ["~/src"]`
 in the config does the same for good. Open folders may lie outside the launch
-folder; every other place outside it is refused to `write` and `edit`. In
+folder; `write` and `edit` ask for every other place outside it. In
 `guarded` mode edits in open folders do not ask; `ask` mode still confirms each one.
 
 ### Rules
@@ -265,8 +300,11 @@ Answering `a` writes `~/.config/lacli/permissions.json`, kept out of your config
 so a stray keystroke can never clobber your provider settings:
 
 ```json
-{ "permissions": [{ "action": "bash", "resource": "git push *", "effect": "allow" }] }
+{ "permissions": [{ "action": "bash", "resource": "git push *", "effect": "allow", "project": "/home/you/src/app" }] }
 ```
+
+A grant holds in the project it was given in. Grants without `project`, from
+versions before 0.3.0, still hold everywhere, except for what `auto` asks about.
 
 A grant settles an `ask` and nothing else: it cannot undo a `deny` you wrote,
 and it is consulted *before* the read-only classifier, so your own answer always
@@ -296,21 +334,41 @@ overrides even `auto`, and the "do not retry" decline text are
 command class no blanket mode may cover, and `(a)ll` / `(s)kip all` grouping are
 [aider](https://github.com/Aider-AI/aider)'s.
 
-## TODO runs
+## Unattended work
 
-Name an existing `TODO.md` in a message ("do T3 of TODO.md"), or type `/todo`, and
-LaCLI starts a run. It has no step limit and stops only when:
+Settle the questions first, then let LaCLI work. There are two ways to say what
+should be true at the end:
 
-- **a decision is needed**: a design choice only you can make. The question and
-  its options are shown; type your answer and the run goes on;
-- **everything you asked for is finished**. After each item it goes straight on
-  to the next one your request covers;
-- you press `esc` or type `/todo stop`, or the model sends three replies in a row
-  without doing any work.
+```
+/goal the import reads all five formats --check "npm test"
+/todo                       # the open items of TODO.md
+```
 
-A reply that just stops, without one of these signals, sends the model back to
-work. What you type during a run reaches it at the next step. Approvals still
-ask: choose `/mode auto` or press `ctrl+a` for a run that nobody watches.
+Naming an existing `TODO.md` in a message ("do T3 of TODO.md") starts a run as well,
+and so does answering a plan with `1`.
+
+**During a run** there is no step limit and nothing asks. In `guarded` or `ask` mode
+LaCLI asks once at the start whether it may work unattended; yes means `auto` until
+the run ends. What `auto` would ask about is refused instead, the agent looks for
+another way, and the refused actions are listed at the end. What you type reaches the
+agent at its next step. Errors of the model server are retried, with growing pauses.
+
+**The agent does not decide alone that it is finished.** When it says so:
+
+1. the check command has to succeed (`--check`, or `"check"` in the config). If it
+   fails, its output goes back to the agent;
+2. a separate request reviews the evidence in the conversation: command output, test
+   results, file contents. What is missing goes back to the agent.
+
+**A run ends** when both agree, and pauses when
+
+- only you can make the next choice: the question and its options are shown, and your
+  answer makes it go on;
+- three reviews in a row find no progress, or after 50 rounds (`"maxRounds"`);
+- the model server stays away, or you press `esc`.
+
+Type `continue` to resume a paused run, also after `lacli -c` in a later session.
+A bell and a desktop notification tell you when a run ends or needs you.
 
 ### The TODO.md format
 
@@ -384,11 +442,11 @@ Jobs keep running when you quit: LaCLI prints their process group and log file.
 Logs live in `~/.local/share/lacli/jobs/` for 14 days. Commands have no terminal,
 so `sudo` cannot ask for a password.
 
-**Check-in (off by default).** With `/jobs checkin on`, a job that prints nothing
-for a few minutes wakes the agent once, so it can judge whether the job is stuck.
-In the config: `"jobCheckins": true` and `"jobCheckinMinutes": 5`;
-`LACLI_JOB_CHECKINS=1` or `0` overrides it for one run. It costs a model request per
-silent job, which is why it is off.
+**Check-in.** In an unattended run, a job that prints nothing for a few minutes
+wakes the agent once, so it can judge whether the job is stuck. Elsewhere this is off,
+because it costs a model request per silent job: `/jobs checkin on`, or
+`"jobCheckins": true` and `"jobCheckinMinutes": 5` in the config, or
+`LACLI_JOB_CHECKINS=1` for one run.
 
 LaCLI also follows up on truncated and empty replies, retries when the model
 server is silent for `"stallSeconds"` (290), and says so when it stops after
@@ -396,44 +454,46 @@ server is silent for `"stallSeconds"` (290), and says so when it stops after
 
 ## Context window & auto-compact
 
-A session that runs long enough eventually stops fitting. LaCLI keeps a running
-estimate of how much of the model's window the next request would carry, and when
-it passes **half** the window it summarizes the old turns into one digest *before*
-sending — so a long session degrades into a summary plus recent work instead of an
-`HTTP 400: This model's maximum context length is 262144 tokens`.
+LaCLI estimates how much of the model's window the next request would carry, and
+makes room shortly before it is full. It keeps 15% free, at least 16k tokens (but
+never more than a quarter of a small window): a 262k window is used up to 223k.
 
-**How full it thinks it is**, best source first:
+1. **Old tool output goes first.** The newest 40k tokens of it stay; for the rest the
+   agent can run the tool again. Nothing that was said is lost.
+2. **Then a handover.** The model writes down objective, requirements, decisions, work
+   done and in progress, next steps, files and facts. Your own messages are quoted word
+   for word, and the last 15k tokens of the conversation stay as they are. The next
+   compaction updates the handover. `/compact the parser design` names something to keep.
 
-1. what the server reported for the last prompt of this shape (`usage
-   prompt_tokens`), plus a characters÷4 estimate of everything appended since;
-2. a plain characters÷4 estimate of the transcript when the server says nothing
-   (Ollama and most local servers do);
-3. the window itself, taken in this order: `"contextWindow"` in the config or
-   `$LACLI_CONTEXT_WINDOW` or `--context`, then a number a server stated in an
-   error it just returned (learned per model for the session), then the built-in
-   table for the model id, then 32768 as the "an ordinary chat window" last
-   resort.
+If the handover fails, nothing is removed as long as the conversation still fits.
 
-Learning from the refusal is what makes an unknown local model work: the first
-oversized request fails, LaCLI reads `262144` out of the message, compacts
-against that, and sends the same turn again — one retry, then a real error.
+**The window** is taken from the first of these that is known:
+
+1. `"contextWindow"` in the config, `$LACLI_CONTEXT_WINDOW` or `--context`;
+2. what the server states, in its model list or in the error for a prompt that is too
+   long (remembered for 14 days in `~/.local/share/lacli/windows.json`);
+3. the built-in table for the model id.
+
+When none is known, LaCLI does not guess: it compacts when the server says that the
+prompt is too long, learns the number from the message, and sends the request again.
+Ollama cuts long prompts without an error, so 32768 is assumed there until it reports
+the window of the loaded model.
 
 | knob | default | how to change it |
 |---|---|---|
 | `autoCompact` | `true` | `"autoCompact": false` in config, `/compact off`, `--no-autocompact` |
-| `compactAt` | `0.5` | `"compactAt": 0.75` in config (fraction of the window) |
-| `contextWindow` | per model | `"contextWindow": 262144`, `$LACLI_CONTEXT_WINDOW`, `--context 262144` |
+| `compactAt` | as late as is safe | `"compactAt": 0.6` in config (a share of the window) |
+| `contextWindow` | see above | `"contextWindow": 262144`, `$LACLI_CONTEXT_WINDOW`, `--context 262144` |
 
-`/context` prints the whole story — used, window, percentage, where the window
-came from, and the last prompt the server actually counted. A bare `/compact` does
-it on demand at any size, `/compact status` is `/context`, `/clear` resets the
-counters, and the status line grows a `· 61% ctx` once the fill is worth watching.
+`/context` shows the numbers and where the window came from, `/compact` compacts now,
+and the status line shows the fill once it passes 25%.
 
-What survives a compaction: the system prompt, a summary written by the model
-itself, and the last few messages of real work. Tool calls and their output
-fold into the summary as text (`[calls: bash("git push")] → [result] …`), so the
-model still knows what it did. If a summarising model refuses to summarize, the
-turns are still trimmed rather than resent to a window that already said no.
+## Project instructions
+
+LaCLI reads `AGENTS.md` at the start of a conversation, or `CLAUDE.md` where there is
+none, in every folder from the top of the git repository down to the launch folder.
+`~/.config/lacli/AGENTS.md` holds for every project. `"instructions": false` turns
+this off.
 
 ## Providers & keys
 
@@ -494,13 +554,19 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `zen` | `false` | hide the status line |
 | `details` | `false` | start with tool output expanded; also `LACLI_DETAILS=1` |
 | `autoResume` | `false` | continue the latest session at startup |
-| `autoCompact` | `true` | summarize old turns by itself |
-| `compactAt` | `0.5` | how full the window may get first |
-| `contextWindow` | from the model | window size in tokens; also `$LACLI_CONTEXT_WINDOW` |
-| `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a TODO run) |
+| `autoCompact` | `true` | make room in the context by itself |
+| `compactAt` | as late as is safe | share of the window to use before making room |
+| `contextWindow` | from the server or the model | window size in tokens; also `$LACLI_CONTEXT_WINDOW` |
+| `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a run) |
+| `check` | — | command that must succeed before a run counts as done |
+| `review` | `true` | review the evidence before a run ends |
+| `unattended` | `true` | runs do not stop for approvals |
+| `maxRounds` | `50` | reviews and failed checks before a run pauses |
+| `notify` | `true` | bell and desktop notification when LaCLI needs you or is done |
+| `instructions` | `true` | read `AGENTS.md` / `CLAUDE.md` |
 | `stallSeconds` | `290` | silence from the server before a retry; more than 300 has no effect |
 | `jobWakeLimit` | `10` | turns that jobs may start between two of your messages |
-| `jobCheckins` | `false` | look at jobs that go silent; `$LACLI_JOB_CHECKINS` wins |
+| `jobCheckins` | `false` | look at jobs that go silent, outside runs too; `$LACLI_JOB_CHECKINS` wins |
 | `jobCheckinMinutes` | `5` | how long a job may be silent first |
 
 The theme is not stored: use `/theme`, `--theme` or `$LACLI_THEME`.
@@ -567,7 +633,17 @@ src/terminal.js   raw-mode terminal, key decoding, line editor
 src/renderer.js   append-only transcript, markdown rendering
 src/clipboard.js  system clipboard (wl-copy/xclip/xsel, OSC 52 fallback)
 src/commands.js   slash commands
-src/app.js        wiring, agent loop, sessions
+src/risk.js       what a shell command reaches: what `auto` asks about
+src/app.js        wiring, keys, messages, sessions
+src/agent.js      system prompt, agent loop, retries
+src/runs.js       unattended runs: /goal, /todo, check and review
+src/compaction.js keeping the conversation inside the window
+src/approvals.js  approval prompt, questions, plans, modes
+src/panels.js     the other commands
+src/undo.js       /undo
+src/instructions.js  AGENTS.md / CLAUDE.md
+src/headless.js   lacli -p
+src/cli.js        command line
 scripts/          build-deb.sh (Debian package builder)
 debian/           Debian source package layout
 test/             unit tests + pty smoke tests

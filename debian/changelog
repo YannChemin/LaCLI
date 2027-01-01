@@ -1,3 +1,24 @@
+lacli (0.3.0) unstable; urgency=medium
+
+  * Unattended work: /goal <objective> [--check <command>], /todo and approved
+    plans run without questions. A run ends when the check command passes and a
+    review of the evidence agrees; it can be paused and resumed.
+  * auto mode works alone inside the project and asks only before what leaves it
+    or cannot be undone. guarded mode asks for programs it does not know.
+  * Remembered answers belong to the project. New answer "t": no, and do this
+    instead. Shift+Tab changes the mode.
+  * Context: an unknown window is no longer taken for 32k, compaction happens
+    shortly before the window is full, old tool output goes first, and the
+    summary is a structured handover with the user's own messages.
+  * Questions with options (ask_user), plans to approve (present_plan), /undo,
+    AGENTS.md, notifications, headless mode (-p), read with offset and limit.
+  * Typed messages reach the agent at its next step. Failed requests are retried
+    with growing pauses.
+  * Links that lead out of the project, and .git, no longer count as inside it.
+  * The source of App is split into modules by topic.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 09:54:04 +0100
+
 lacli (0.2.12) unstable; urgency=medium
 
   * A TODO.md that does not follow the format is converted by the model when

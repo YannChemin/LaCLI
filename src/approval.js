@@ -260,6 +260,7 @@ export const READONLY_COMMANDS = [
   // dev / data tooling
   ['git', 'version control (read)'],
   ['gh', 'GitHub CLI (read verbs)'],
+  ['xerj', 'local code search (search / def)'],
   ['jq', 'compile JSON / pretty-print'],
   ['sqlite3', 'SQL database (read)'],
   ['ncdu', 'disk usage analyzer (TUI)'],
@@ -405,6 +406,17 @@ function basename(cmd) {
   return s || '';
 }
 
+const HARMLESS_REDIRECT = /^(?:&?>>?\s*\/dev\/null(?![\w/.-])|>&\d(?!\w)|<\s*[\w.~/-]+)/;
+
+/** Shell grammar around a command: `do rm x` is the command `rm x`, and
+ *  `for f in a b` or `done` run nothing at all. */
+function withoutKeywords(tokens) {
+  let i = 0;
+  while (i < tokens.length && /^(do|then|else|elif|if|while|until|!|\{)$/.test(tokens[i])) i++;
+  const rest = tokens.slice(i);
+  return /^(for|select|case|done|fi|esac|\})$/.test(rest[0] || '') ? [] : rest;
+}
+
 /** Split a shell command into simple segments on unquoted separators.
  *  Returns null when a construct that can hide execution or writes appears
  *  (substitution, redirection, background, unbalanced quotes). */
@@ -420,7 +432,8 @@ function splitSegments(command) {
   };
   const pushSegment = () => {
     pushToken();
-    if (tokens.length) segments.push(tokens);
+    const command = withoutKeywords(tokens);
+    if (command.length) segments.push(command);
     tokens = [];
   };
 
@@ -439,7 +452,22 @@ function splitSegments(command) {
     }
     if (ch === "'" || ch === '"') { quote = ch; hasToken = true; continue; }
     if (ch === '$' && (next === '(' || next === '{')) return null;
+    // Throwing output away, joining stderr to stdout and reading from a file
+    // change nothing, so they do not make a command unreadable.
+    const redirect = HARMLESS_REDIRECT.exec(command.slice(i));
+    if (redirect) {
+      if (/^\d$/.test(cur)) { cur = ''; hasToken = false; } // the 2 of 2>
+      pushToken();
+      i += redirect[0].length - 1;
+      continue;
+    }
     if (ch === '`' || ch === '<' || ch === '>' || (ch === '&' && next !== '&')) return null;
+    if (ch === '#' && !hasToken) { // a comment, up to the end of the line
+      while (i + 1 < command.length && command[i + 1] !== '\n') i++;
+      continue;
+    }
+    // A subshell is a list of commands, not part of the first one's name.
+    if (ch === '(' || ch === ')') { pushSegment(); continue; }
     if (ch === '\n' || ch === '\r' || ch === ';' || ch === '|' || ch === '&') {
       pushSegment();
       if ((ch === '&' || ch === '|') && next === ch) i++; // && / ||
@@ -519,14 +547,18 @@ function safeInlineScript(tokens) {
   return !DANGEROUS_SCRIPT.test(script);
 }
 
-function safeSegment(tokens) {
+/** Is one simple command, already split into words, read-only? */
+export function safeSegment(tokens) {
   if (!tokens.length) return true;
+  // Setting a variable runs nothing, unless it changes how commands are found.
+  if (tokens.every((t) => isAssignment(t) && !/\$\(|`/.test(t) && !/^(PATH|IFS|ENV|PAGER|EDITOR|(LD|BASH|GIT)_)/.test(t))) return true;
   if (tokens.some(isAssignment)) return false;
   if (tokens.some((t) => /\$\(|`|\$\{/.test(t))) return false;
   const cmd = basename(tokens[0]);
   const args = tokens.slice(1);
   if (cmd === 'cd') return args.length <= 1;
   if (cmd === 'git') return safeGit(tokens);
+  if (cmd === 'xerj') return ['search', 'def'].includes(args[0]);
 
   // Package tools that have read-only query subcommands. These are guarded
   // here (before the block check) so `dpkg -l`, `apt list`, `pip list`, … are
@@ -728,8 +760,9 @@ function safeSegment(tokens) {
   if (cmd === 'grep' || cmd === 'rg') {
     return !args.some((a) => /^--(pre|pre-glob)$|^--pre=/.test(a));
   }
-  // Unknown CLI: informational by default unless it used a write option above.
-  return true;
+  // Anything else is only read-only when the list above knows it: an unknown
+  // program or a script of the project may do whatever it likes.
+  return READONLY_NAMES.has(cmd) && (!tokens[0].includes('/') || /^\/(usr\/)?s?bin\//.test(tokens[0]));
 }
 
 function idxIsWrite(args, flag) {

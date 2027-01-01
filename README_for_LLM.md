@@ -25,8 +25,19 @@ Hard constraints (do not violate without being asked):
 
 ```
 bin/lacli.js          entry shim; resolves src/app.js (repo or /usr/lib/lacli)
-src/app.js            App class: key dispatch, agent loop, slash commands,
-                      session persistence (~/.local/share/lacli/sessions/)
+src/app.js            App class: wiring, key dispatch, onSubmit, sessions
+                      (~/.local/share/lacli/sessions/). The rest of App is in
+                      class mixins, `(Base) => class extends Base`:
+src/agent.js            system prompt, agentLoop, turn, retries, job notices
+src/runs.js             unattended runs: /goal, /todo, check command, review
+src/compaction.js       window discovery, pruning, handover summaries
+src/approvals.js        approval modal, ask_user, present_plan, modes, /writes
+src/panels.js           help, model, provider, theme, copy, undo and the like
+src/cli.js            parseArgs, startApp
+src/headless.js       lacli -p: PlainRenderer and exit status
+src/risk.js           shell reader and riskOf(): what `auto` must ask about
+src/undo.js           /undo for write and edit
+src/instructions.js   AGENTS.md / CLAUDE.md into the system prompt
 src/terminal.js       Terminal (raw-mode tty wrapper, escape-sequence decoder,
                       alt screen) + LineEditor (buffer, cursor, history,
                       word-wise completion)
@@ -61,18 +72,17 @@ src/policy.js         approval engine: modes, {action,resource,effect} rules,
 test/core.test.js     unit tests (node:test, zero deps) — run with `npm test`
 test/jobs.test.js     jobs, wake-ups and turn endings, against a scripted fake
                       model server
+test/goal.test.js     risk, goals, questions, plans, context, undo, headless
+test/fake.js          the scripted model server and an App without a screen
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen
 scripts/build-deb.sh  builds dist/lacli_<ver>_all.deb with plain dpkg-deb
 debian/               debhelper source packaging (dpkg-buildpackage route)
 ```
 
-There is no `src/agent.js`; the agent loop lives in `App.turn()` /
-`App.agentLoop()` inside `src/app.js`.
-
 ## Control flow (the important path)
 
-1. `bin/lacli.js` → `startApp(argv)` in `src/app.js`.
+1. `bin/lacli.js` → `startApp(argv)` in `src/cli.js`.
 2. `App.start()` enters the alt screen, installs the key listener, starts
    the GNOME theme watcher, then awaits `App.loadSession()` when
    `-c`/`--continue`/`-r`/`--resume` (or `config.autoResume`) is set.
@@ -81,7 +91,7 @@ There is no `src/agent.js`; the agent loop lives in `App.turn()` /
    `LineEditor` mutates → `App.refreshPrompt()` → `Renderer.setPrompt`.
 4. On Enter: `/…` (or a colon verb `EX_COMMANDS` maps, e.g. `:q`, `:w file`)
    → `runCommand`; otherwise the text is appended to the
-   transcript and `this.messages`, then `agentLoop()` runs up to `cfg.maxSteps` (50, unlimited in a TODO run) turns:
+   transcript and `this.messages`, then `agentLoop()` runs up to `cfg.maxSteps` (50, unlimited in a run) turns:
    `turn()` streams one completion (offering only the tools the active mode
    has not denied); if it contains tool calls, each goes through
    `Policy.decide` → `allow` runs, `ask` opens the modal, `deny` is refused
@@ -178,16 +188,24 @@ feeds `t._dispatch` directly — no pty needed).
   in the config. Modals replace `term._listener`, so `onKey` does not run while
   one is open; each modal handles `ctrl-a` itself. A rule denying a whole tool makes
   `visibleTools()` hide it from the request.
-- TODO runs (`src/todo.js` + `App.startTodo/taskStatus/keepTodoGoing`): while
-  `this.todo` is set there is no step limit and no `jobWakeLimit`, and `turn()` adds
-  `runInstructions` + `TODO_FORMAT` to the system prompt and `task_status` to the
-  tools. `task_status` bypasses the policy because it is a signal, but writes the
-  file only if an `edit` of it is not denied. `turn()` returns `'decision'` to stop
-  for the user; `todo.waiting` then holds job wake-ups back. A reply without a
-  signal goes to `keepTodoGoing`; `MAX_IDLE_REPLIES` steps without a real tool call
-  end the run, which is the only guard against an endless loop. `deliverQueued`
-  hands typed messages over at each step. The TODO.md format is defined once, in
-  `TODO_FORMAT`; change `parseTodo`, `checkTodo` and the README with it.
+- Runs (`src/runs.js`): `this.run` is a TODO run or a goal, `{kind, file, request,
+  check, waiting, idle, rounds, stalls, worked, refused, unattended}`. While it is set
+  there is no step limit and no `jobWakeLimit`, `requestFrame()` adds `runNote()` to
+  the system prompt and `task_status` to the tools (and takes `ask_user` away).
+  `task_status` bypasses the policy because it is a signal, but writes TODO.md only if
+  an `edit` of it is not denied. `turn()` returns `'decision'` to stop for the user.
+  - Unattended: `goUnattended()` sets `policy.unattended`, which turns every `ask` into
+    a denial with its reason, and puts `guarded`/`ask` on `auto` after one question;
+    `attend()` undoes both. Denied calls are collected in `run.refused`.
+  - End: `finished` (or, for a goal, any reply without a signal) goes to `review()`,
+    called after all tool calls are answered: first the check command, then
+    `askQuietly(REVIEW)`, whose JSON verdict is done, continue, blocked or wait.
+    Nothing but these two ends a run as done. `sendBack()` counts rounds and stalls;
+    `MAX_STALLS`, `maxRounds` and `MAX_IDLE_REPLIES` are the guards against an endless loop.
+  - Pause: `pauseRun`/`endRun` keep it in `this.pausedRun`, saved with the session;
+    "continue" resumes it. A run never restarts without the user.
+  - The TODO.md format is defined once, in `TODO_FORMAT` (`src/todo.js`); change
+    `parseTodo`, `checkTodo` and the README with it.
 - TODO.md conversion (`App.convertTodo`, from `start()`, `onSubmit` and `/todo
   convert`): the parser is strict on purpose, do not teach it other formats. Any
   other file is converted by the model first, in a separate message list
@@ -205,27 +223,36 @@ feeds `t._dispatch` directly — no pty needed).
   strict chat templates refuse. `job.reported` stops the same result from being
   told twice, `jobEpoch` cuts off jobs from before `/clear` or `/resume`,
   `wakePaused` (Esc) and `jobWakeLimit` hold wake-ups back.
-- **Job check-in: built but disabled.** `App.onJobQuiet` wakes the agent once
-  for a job that has printed nothing for `jobCheckinMinutes`. Enable it with
+- **Job check-in: active in unattended runs, otherwise disabled.** `App.onJobQuiet`
+  wakes the agent once for a job that has printed nothing for `jobCheckinMinutes`.
+  Enable it everywhere with
   `/jobs checkin on`, `"jobCheckins": true` or `LACLI_JOB_CHECKINS=1` when jobs
   hang without anyone noticing.
 - Endings: `chatStream` yields `{type:'stop', reason}` and throws a `retryable`
   `LLMError` after `cfg.stallMs` of silence; `turn()` follows up truncated or
-  empty replies at most `MAX_NUDGES` times in a row.
-- Context window (`src/context.js` + `App.refreshWindow/learnWindow/
-  contextUsed/autoCompactDue/compact/tailStart`): `turn()` compacts *before*
-  sending when `contextUsed() >= window * cfg.compactAt`, records the
-  server's `prompt_tokens` as the next baseline (plus an estimate of what was
-  appended since), and on a `400` naming the real limit learns the window,
-  compacts and retries the turn once. `tailStart` never keeps the whole
-  transcript: `keep = Math.min(6, messages.length - 1)` and the shrink loop
-  also runs while the tail would start at 0, or the tail is over 25% of the
-  window. A summariser that will not summarize still trims (auto path).
-  `/compact on|off|status`, `/context`, `--autocompact/--no-autocompact`.
+  empty replies at most `MAX_NUDGES` times in a row. `retryPause()` waits and retries
+  failed requests: 4 times, in a run 12 times, with doubling pauses and `Retry-After`.
+- Context window (`src/context.js`, `src/compaction.js`): before a request `makeRoom()`
+  checks `contextUsed()` against `compactCeiling()`. First `pruneToolOutput` empties old
+  tool results, then `compact()` has the model write a handover (structure in
+  `summaryRequest`; asked within the conversation so that the server's cache is used,
+  as a digest if that fails). `replaceOld` adds the user's messages verbatim and keeps
+  roles alternating. A failed summary removes nothing, except with `overflow: true`,
+  after the server has refused the prompt. An unknown window is 0 and never triggers
+  anything: do not go back to guessing a small one, it made long sessions summarize
+  constantly. `learnWindow` stores what a server states in `windows.json`.
+- `auto` (`src/risk.js`): its rules ask for bash/write/edit, then `Policy.decide` lets
+  the call run unless `riskIn()` names a reason. `riskOf` reads the command with
+  `readShell` (quotes, substitutions, here-documents, variables, loops, `cd`) and has
+  to answer with a reason whenever it cannot read one. An `ask` written in the config
+  (`byUser`) is never settled by it. Paths are compared with `realPath`, so that a
+  link out of the project is outside. Grants carry `project`; those without hold
+  everywhere but never settle a risk.
 - Approval policy (`App.confirmTool` + `src/approval.js`): `read`/`glob`/`grep`,
   all clearly read-only `bash` (git reads, file/system/data queries, safe
   inline scripts), and `write`/`edit` inside launch cwd are auto-approved;
-  mutating or shell-executing commands still prompt, except in `yolo`.
+  mutating commands, unknown programs and project scripts prompt, except in `auto`
+  (see above) and `yolo`.
   `src/approval.js` exports `READONLY_COMMANDS` — the ≈200-entry Debian
   read-only greenlist (name + one-line description) that `isReadOnlyBash`
   auto-approves and that drives prompt completion. Per-command guards keep
@@ -293,18 +320,14 @@ feeds `t._dispatch` directly — no pty needed).
   default (`appendTool`), with `/details` / `ctrl+t` to expand.
 - Busy indicator: `setBusy(true, 'thinking')` for the agent loop;
   `confirmTool()` switches it to `setBusy(true, 'asking')` while waiting on
-  the `y/a/f/n/s` approval listener and restores `'thinking'` on the answer.
+  the `y/a/f/n/t/s` approval listener and restores `'thinking'` on the answer.
 - Key routing: while `awaitingApproval` the approval listener replaces
   `App.onKey` and owns every key, `ctrl-a` included (test key handling through
   `Terminal._dispatch`, not by calling `onKey`; `refreshPrompt()` shows a read-only
   "waiting for approval" prompt, and the editor draft is restored on the
   answer). While `running`, all editing keys go to `LineEditor` as usual;
-  only `enter` diverts (pushes the line to `queuedInputs`, drained by
-  `agentLoop()`'s `finally` after the run) and `escape`/`ctrl-c` abort.
-- `/compact` replaces old history with a model-generated summary, keeping the
-  last few messages (never all of them, never more than a quarter of the
-  window); with `autoCompact` on it runs by itself at `compactAt` of the
-  window, before the request that would overflow (see above).
+  only `enter` diverts (pushes the line to `queuedInputs`; `deliverQueued()` hands text
+  to the next step, commands wait for `agentLoop()`'s `finally`) and `escape`/`ctrl-c` abort.
 - Sessions auto-save after every turn to
   `~/.local/share/lacli/sessions/<uuid>.json`. `src/resume.js` implements
   cross-agent discovery for LaCLI JSON sessions, OpenCode SQLite

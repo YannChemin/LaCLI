@@ -33,6 +33,9 @@ export class Terminal {
     this.setMouse(false);
   }
 
+  /** Ask for attention: the terminal decides whether that is a sound. */
+  bell() { this.stdout.write('\x07'); }
+
   setMouse(on) {
     this.mouse = Boolean(on);
     // SGR mouse reporting: enables wheel scrolling. When off, native terminal

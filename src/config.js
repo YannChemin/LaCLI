@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfigFile, saveConfigFile, CONFIG_PATH, PERMISSIONS_PATH } from './theme.js';
 import { modeNamed, expandPermissions, DEFAULT_MODE } from './policy.js';
-import { contextWindowFor, COMPACT_AT } from './context.js';
+import { windowFromModelEntry } from './context.js';
 
 // ---------------------------------------------------------------------------
 // Provider registry. Every provider speaks either the OpenAI chat-completions
@@ -160,14 +160,12 @@ export class Config {
     // `autoApprove` (the old boolean) survives as an alias for the `auto` mode,
     // so an existing config keeps behaving the same.
     this.mode = resolveMode(this.file, process.env.LACLI_MODE);
-    // Context window handling: compact at half the window by default, which
-    // leaves room for a long tool-heavy answer after the summary.
+    // Context window handling: compact as late as is safe (src/context.js),
+    // unless "compactAt" names a share of the window.
     this.autoCompact = this.file.autoCompact === undefined
       ? true
       : Boolean(this.file.autoCompact);
-    this.compactAt = Number.isFinite(Number(this.file.compactAt)) && Number(this.file.compactAt) > 0
-      ? Math.min(Number(this.file.compactAt), 0.95)
-      : COMPACT_AT;
+    this.compactAt = Number(this.file.compactAt) > 0 ? Math.min(Number(this.file.compactAt), 0.95) : null;
     // An explicit "contextWindow" is a claim about the model; the number the
     // server reports (or its error message) outranks it.
     this.contextWindowOverride = Number(this.file.contextWindow) > 0
@@ -189,6 +187,38 @@ export class Config {
       ? process.env.LACLI_JOB_CHECKINS === '1'
       : this.file.jobCheckins === true;
     this.jobCheckinMinutes = positive(this.file.jobCheckinMinutes, 5);
+    // A run (/goal, /todo) works unattended: it never stops for an approval.
+    this.unattended = this.file.unattended !== false;
+    // Before a run ends, the model reviews the evidence in a separate request.
+    this.review = this.file.review !== false;
+    // Shell command that must succeed before a run counts as done.
+    this.check = typeof this.file.check === 'string' ? this.file.check.trim() : '';
+    this.maxRounds = Math.ceil(positive(this.file.maxRounds, 50));
+    // Bell and desktop notification when LaCLI needs the user or is done.
+    this.notify = this.file.notify !== false;
+    // AGENTS.md / CLAUDE.md of the project go into the system prompt.
+    this.instructions = this.file.instructions !== false;
+  }
+
+  /** The window the server itself states for the current model, or null. */
+  async discoverWindow() {
+    const def = this.providerDef;
+    if (def.kind !== 'openai') return null;
+    const get = async (url) => {
+      const res = await fetch(url, {
+        headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}, signal: AbortSignal.timeout(4000),
+      });
+      return res.ok ? res.json() : {};
+    };
+    const named = (list) => (list || []).find((m) => (m.id || m.name) === this.modelId);
+    try {
+      if (this.provider === 'ollama') {
+        // What the loaded model really runs with, not what it was trained for.
+        return windowFromModelEntry(named((await get(`${def.baseURL.replace(/\/v1\/?$/, '')}/api/ps`)).models));
+      }
+      const list = await get(`${def.baseURL}/models`);
+      return windowFromModelEntry(named(list.data || list.models));
+    } catch { return null; }
   }
 
   get providerDef() {

@@ -1,5 +1,5 @@
-import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync, mkdtempSync } from 'node:fs';
-import { join, resolve, relative, dirname, sep } from 'node:path';
+import { readFileSync, realpathSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { basename, join, resolve, relative, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import { JobManager, formatDuration, readLog } from './jobs.js';
@@ -19,7 +19,8 @@ const OUTSIDE = 'Error: path escapes the working directory, and its folder is no
 
 /** Files may be changed in the launch folder and in folders the user opened. */
 function writable(path, ctx) {
-  return withinCwd(path, ctx.cwd)
+  return ctx.approved // the approval policy has already judged this very path
+    || withinCwd(path, ctx.cwd)
     || (ctx.writeFolders || []).some((dir) => pathIsInsideDir(dir, path, ctx.cwd));
 }
 
@@ -44,9 +45,7 @@ function jobReport(jobs, id) {
 }
 
 function withinCwd(p, cwd) {
-  const abs = resolve(cwd, p);
-  const rel = relative(cwd, abs);
-  return !rel.startsWith('..') && !resolve(abs).startsWith('/..');
+  return pathIsInsideDir('.', p, cwd);
 }
 
 // --- tool implementations ----------------------------------------------------
@@ -54,11 +53,13 @@ function withinCwd(p, cwd) {
 const tools = {
   read: {
     name: 'read',
-    description: 'Read a text file from the working directory. Returns content with line numbers.',
+    description: 'Read a text file. Returns content with line numbers, up to about 20000 characters; use offset and limit to read on in a longer file.',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'File path relative to the working directory' },
+        offset: { type: 'number', description: 'First line to return, counted from 1' },
+        limit: { type: 'number', description: 'Number of lines to return' },
       },
       required: ['path'],
     },
@@ -70,8 +71,17 @@ const tools = {
       if (st.size > MAX_READ_BYTES) return `Error: file too large (${st.size} bytes)`;
       const content = readFileSync(p, 'utf8');
       const lines = content.split('\n');
-      const numbered = lines.map((l, i) => `${String(i + 1).padStart(5, ' ')}| ${l}`).join('\n');
-      return truncate(numbered);
+      const from = Math.max(0, Math.floor(Number(args.offset) || 1) - 1);
+      const to = Number(args.limit) > 0 ? Math.min(lines.length, from + Math.floor(Number(args.limit))) : lines.length;
+      if (from >= lines.length) return `Error: ${args.path} has only ${lines.length} lines`;
+      let out = '';
+      let at = from;
+      for (; at < to; at++) {
+        const line = `${String(at + 1).padStart(5, ' ')}| ${lines[at]}\n`;
+        if (out && out.length + line.length > MAX_OUTPUT) break;
+        out += line.length > MAX_OUTPUT ? `${line.slice(0, MAX_OUTPUT)}… [line cut]\n` : line;
+      }
+      return at < lines.length ? `${out}… [lines ${from + 1}-${at} of ${lines.length}; read on with offset ${at + 1}]` : out.slice(0, -1);
     },
   },
 
@@ -385,10 +395,19 @@ export function globToRegExp(pattern) {
  *  `..` that climbs out, or an absolute path that never lived inside, is seen
  *  for what it is. */
 export function pathIsInsideDir(dir, path, cwd = process.cwd()) {
-  const base = resolve(cwd, String(dir || '.'));
-  const target = resolve(cwd, String(path || ''));
+  const base = realPath(resolve(cwd, String(dir || '.')));
+  const target = realPath(resolve(cwd, String(path || '')));
   const rel = relative(base, target);
   return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..');
+}
+
+/** Where an absolute path really leads: a link inside the project may point
+ *  out of it. The part that does not exist yet is kept as it is. */
+export function realPath(path) {
+  for (let dir = path, rest = ''; ; rest = join(basename(dir), rest), dir = dirname(dir)) {
+    try { return join(realpathSync(dir), rest).replace(/(.)\/$/, '$1'); } catch { /* not there yet: try its parent */ }
+    if (dirname(dir) === dir) return path;
+  }
 }
 
 export const TOOL_DEFS = Object.values(tools).map((t) => ({

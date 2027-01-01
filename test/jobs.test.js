@@ -1,89 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { App } from '../src/app.js';
+import { fakeModel, lastContent, makeApp, sleep, tmp, until } from './fake.js';
 import { JobManager, formatDuration, readLog } from '../src/jobs.js';
 import { chatStream } from '../src/llm.js';
 import { Policy, MODES } from '../src/policy.js';
-import { themeFor } from '../src/theme.js';
+import { App } from '../src/app.js';
 import {
   checkTodo, lostLines, markItem, nextItem, parseTodo, progress, todoFileIn, TODO_FORMAT, TODO_TEMPLATE,
 } from '../src/todo.js';
 import { runTool } from '../src/tools.js';
 
-const tmp = () => mkdtempSync(join(tmpdir(), 'lacli-jobs-test-'));
-const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
-async function until(check, what, ms = 8000) {
-  const end = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
-    await sleep(20);
-  }
-}
 const alive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
-
-/** A model server that plays `replies` in order and records the requests.
- *  A reply is { text, bash, raw, stop } or 'hang' or 'drop'. */
-async function fakeModel(t, replies) {
-  const requests = [];
-  const server = createServer((req, res) => {
-    let body = '';
-    req.on('data', (d) => { body += d; });
-    req.on('end', () => {
-      requests.push(JSON.parse(body));
-      const r = replies.shift() ?? { text: 'nothing left to say' };
-      if (r === 'hang') return;
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      const send = (choice) => res.write(`data: ${JSON.stringify({ choices: [choice] })}\n\n`);
-      if (r === 'drop') { send({ delta: { content: 'half a th' } }); setTimeout(() => res.destroy(), 30); return; }
-      if (r.text) send({ delta: { content: r.text } });
-      const args = r.raw ?? (r.bash && JSON.stringify(r.bash));
-      if (args) send({ delta: { tool_calls: [{ index: 0, id: `c${requests.length}`, function: { name: r.tool || 'bash', arguments: args } }] } });
-      send({ delta: {}, finish_reason: r.stop || (args ? 'tool_calls' : 'stop') });
-      res.end('data: [DONE]\n\n');
-    });
-  });
-  await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  return { requests, baseURL: `http://127.0.0.1:${server.address().port}` };
-}
-
-async function makeApp(t, replies, cfg = {}) {
-  const model = await fakeModel(t, replies);
-  const app = Object.create(App.prototype);
-  const shown = [];
-  app.shown = shown;
-  app.requests = model.requests;
-  app.renderer = new Proxy({}, { get: (_, k) => (k === 'appendText' ? (s) => shown.push(s) : () => {}) });
-  app.palette = themeFor('dark');
-  app.cfg = {
-    providerDef: { kind: 'openai', baseURL: model.baseURL }, modelId: 'test', autoCompact: false,
-    maxSteps: 24, jobWakeLimit: 10, jobCheckins: false, jobCheckinMinutes: 5, ...cfg,
-  };
-  app.policy = new Policy({ mode: 'yolo', rules: [], cwd: tmpdir(), interactive: true });
-  app.ctxKnown = {};
-  app.ctx = { model: '', window: 0, reported: 0, reportedAt: 0, overhead: 0 };
-  app.usage = { prompt: 0, completion: 0 };
-  Object.assign(app, {
-    cwd: tmpdir(), messages: [], transcriptLog: [], queuedInputs: [], notices: [], goal: '',
-    jobEpoch: 0, autoWakes: 0, wakePaused: false, commandBusy: false, running: false, awaitingApproval: false,
-  });
-  app.updateStatus = () => {};
-  app.refreshPrompt = () => {};
-  app.saveSession = () => {};
-  app.jobs = new JobManager({
-    dir: tmp(), quietMs: cfg.quietMs, onEnd: (j) => app.onJobEnd(j), onQuiet: (j) => app.onJobQuiet(j),
-  });
-  t.after(() => Promise.all(app.jobs.running().map((j) => app.jobs.kill(j))));
-  app.idle = () => !app.running;
-  app.said = (re) => shown.some((s) => re.test(s));
-  return app;
-}
-const lastContent = (req) => req.messages.at(-1).content;
 
 // --- jobs and tools ---------------------------------------------------------
 
@@ -379,7 +310,7 @@ test('todo run: passes the step limit, pushes on, and stops for a decision', asy
   await app.onSubmit('tiles');
   assert.equal(app.requests.length, 10);
   assert.match(readFileSync(app.file, 'utf8'), /\[x\] T2/);
-  assert.equal(app.todo, null);
+  assert.equal(app.run, null);
   await app.onSubmit('thanks');
   assert.ok(!app.requests[10].tools.some((x) => x.function.name === 'task_status'), 'the tool is gone after the run');
 });
@@ -391,12 +322,12 @@ test('todo run: a model that only talks is stopped, and Esc ends the run', async
   ]);
   await talker.onSubmit('do TODO.md');
   assert.equal(talker.requests.length, 3);
-  assert.ok(talker.said(/without any work/) && !talker.todo);
+  assert.ok(talker.said(/without any work/) && !talker.run);
   const run = esc.onSubmit('do TODO.md');
   await until(() => esc.requests.length === 1, 'the request');
   esc.abort.abort();
   await run;
-  assert.equal(esc.todo, null);
+  assert.equal(esc.run, null);
 });
 
 test('todo run: typed messages join the next step; jobs wake it without limit', async (t) => {
@@ -411,7 +342,7 @@ test('todo run: typed messages join the next step; jobs wake it without limit', 
   assert.equal(app.requests.length, 2, 'waiting for the job');
   await until(() => app.requests.length === 3 && app.idle(), 'the wake-up');
   assert.match(lastContent(app.requests[2]), /BUILT/);
-  assert.equal(app.todo, null);
+  assert.equal(app.run, null);
 });
 
 test('todo run: plan mode never writes the file', async (t) => {
@@ -453,7 +384,7 @@ test('convert: mistakes go back to the model, then the original request runs', a
   const answer = lastContent(app.requests[2]);
   assert.match(answer, /Not finished yet[\s\S]*line 5:[\s\S]*Remember the projection offset/);
   assert.equal(readFileSync(app.file, 'utf8'), good);
-  assert.deepEqual(app.requests[4].messages.slice(1).map((m) => m.content), ['before', 'do T1 of TODO.md'],
+  assert.deepEqual(app.requests[4].messages.slice(1).map((m) => m.content), ['before\n\ndo T1 of TODO.md'],
     'the conversion stays out of the conversation');
 });
 
@@ -468,9 +399,9 @@ test('convert: a failure restores the file and falls back to an ordinary request
   for (const app of [bad, dead]) {
     assert.equal(readFileSync(app.file, 'utf8'), OLD);
     assert.ok(app.said(/conversion failed.*back to its original text/));
-    assert.deepEqual(app.messages.map((m) => m.content), ['before', 'do TODO.md', answer.text]);
+    assert.deepEqual(app.messages.map((m) => m.content), ['before\n\ndo TODO.md', answer.text]);
     assert.ok(!app.requests.at(-1).tools.some((x) => x.function.name === 'task_status'), 'no run');
-    assert.ok(!app.todo && !app.converting);
+    assert.ok(!app.run && !app.converting);
   }
   assert.equal(bad.requests.length, 9, 'three corrections, no more');
   await bad.onSubmit('and TODO.md again');
@@ -488,7 +419,7 @@ test('convert: Esc restores the file and sends nothing', async (t) => {
   assert.equal(readFileSync(app.file, 'utf8'), OLD);
   assert.deepEqual(app.messages.map((m) => m.content), ['before']);
   assert.equal(app.requests.length, 2);
-  assert.ok(app.said(/conversion stopped/) && !app.todo && !app.converting);
+  assert.ok(app.said(/conversion stopped/) && !app.run && !app.converting);
 });
 
 test('convert: never in plan mode, and never for a file that follows the format', async (t) => {

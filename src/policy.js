@@ -29,10 +29,11 @@
 // ---------------------------------------------------------------------------
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, relative, resolve as resolvePath, sep } from 'node:path';
 import { isReadOnlyBash, commandSegments } from './approval.js';
-import { globToRegExp, pathIsInsideDir } from './tools.js';
+import { programs, riskOf, unwrap } from './risk.js';
+import { pathIsInsideDir, realPath } from './tools.js';
 
 // ---------------------------------------------------------------------------
 // Matcher — opencode packages/core/src/util/wildcard.ts
@@ -175,16 +176,19 @@ export const MODES = [
     folders: true,
   },
   {
-    // goose Auto + opencode --auto + aider --yes-always. Aider's one exception
-    // survives here: a mutating shell command still wants a human.
+    // goose Auto + opencode --auto + aider --yes-always. Work inside the project
+    // just runs, shell included; what leaves it or cannot be taken back
+    // (src/risk.js) still asks.
     name: 'auto',
     label: 'auto',
-    note: 'act without asking, except mutating shell commands and flagged risks',
+    note: 'works alone inside the project; asks before anything that leaves it or cannot be undone',
     rules: [
       { action: '*', resource: '*', effect: 'allow' },
-      { action: 'bash', resource: '*', effect: 'ask' },
+      ...['bash', 'write', 'edit'].map((a) => ({ action: a, resource: '*', effect: 'ask' })),
     ],
     infer: true,
+    folders: true,
+    risk: true,
   },
   {
     // opencode --dangerously-skip-permissions: no prompts, no floor. The
@@ -249,19 +253,36 @@ export const FLOOR = [
   [/:\(\)\s*\{.*\|.*\};\s*:/, 'fork bomb'],
   [/\bchmod\b[^|;&]*(-R\s+)?[0-7]*777[^\d]*\s+\/(\s|$)/, 'world-writable root'],
   [/\b(chown|chgrp)\b[^|;&]*-R[^|;&]*\s+\/(\s|$)/, 'recursive ownership change from root'],
-  [/(^|[\s;|&(])sudo\b/, 'privilege escalation (sudo)'],
   [/\bgit\s+push\b.*(?:--force(?:-with-lease)?|--no-verify|\s-f(\s|$))/, 'forced or hook-skipping git push'],
   [/\bgit\s+(reset\s+--hard|clean\s+-[a-zA-Z]*f)/, 'discarding uncommitted work'],
   [/\bDROP\s+(TABLE|DATABASE)\b/i, 'SQL drop'],
   [/\b(truncate|delete\s+from)\b.*\bwhere\s+1\s*=\s*1\b/i, 'SQL mass delete'],
-  [/\b(shutdown|reboot|poweroff|halt)\b/, 'stopping the machine'],
-  [/\bcrontab\b.*\s-r\b|\bsystemctl\s+(disable|mask|stop)\b/, 'disabling system services or jobs'],
 ];
+
+// Programs that are on the floor whatever their arguments. Matched on the name
+// of the program, so that `grep shutdown src` is still only a search.
+const FLOOR_PROGRAMS = {
+  sudo: 'privilege escalation (sudo)', doas: 'privilege escalation (doas)', su: 'privilege escalation (su)',
+  shutdown: 'stopping the machine', reboot: 'stopping the machine', poweroff: 'stopping the machine', halt: 'stopping the machine',
+};
 
 /** The floor finding for a shell command, or null. */
 export function floorHit(command) {
-  const text = String(command || '');
+  // A here-document is the content of a file, not something that runs.
+  const text = String(command || '').replace(/<<-?\s*(['"]?)([\w.-]+)\1([^\n]*)\n[\s\S]*?\n\t*\2(?=\n|$)/g, '$3');
+  if (isReadOnlyBash(text)) return null;
   for (const [re, why] of FLOOR) if (re.test(text)) return why;
+  let started;
+  try { started = programs(text); } catch { started = text.split(/[\s;|&()'"`]+/).map((w) => [w]); }
+  for (const [name, ...args] of started) {
+    if (Object.hasOwn(FLOOR_PROGRAMS, name)) return FLOOR_PROGRAMS[name];
+    if (/^(ba|z|da|k)?sh$/.test(name) && args.includes('-c')) {
+      const why = floorHit(args[args.indexOf('-c') + 1]);
+      if (why) return why;
+    }
+    if (name === 'crontab' && args.includes('-r')) return 'disabling system services or jobs';
+    if (name === 'systemctl' && args.some((a) => /^(disable|mask|stop)$/.test(a))) return 'disabling system services or jobs';
+  }
   return null;
 }
 
@@ -293,12 +314,23 @@ const THREE_PAIR = new Set([
   'kubectl config', 'npm run', 'cargo run', 'docker network', 'docker volume',
 ]);
 
-/** The patterns an "always allow" answer writes for one subcommand. A bare
+/** Programs that run whatever they are given, or delete it. */
+const BROAD = new Set([
+  'python', 'python3', 'node', 'deno', 'ruby', 'perl', 'php', 'lua', 'R', 'Rscript', 'julia', 'bash', 'sh', 'zsh', 'dash', 'fish',
+  'eval', 'exec', 'source', '.', 'ssh', 'rm', 'rmdir', 'shred', 'mv', 'dd', 'chmod', 'chown', 'curl', 'wget', 'find', 'kill',
+  'sudo', 'xargs', 'env',
+]);
+
+/** The patterns an "always allow" answer writes for one subcommand. '' when none is safe. A bare
  *  command still gets a wildcard: the trailing " *" also matches the bare form,
  *  so one answer covers `ls` and `ls -la` alike. */
 export function commandSavePattern(segment) {
-  const tokens = String(segment).trim().split(/\s+/);
+  const text = String(segment).trim();
+  const tokens = unwrap(text.split(/\s+/));
   const head = tokens[0] || '';
+  // `python3 *` or `rm *` would allow anything at all: for those, "always"
+  // means this exact command. With a wildcard in it even that is too wide.
+  if (tokens.length < text.split(/\s+/).length || /^\w+=/.test(head) || BROAD.has(head.split('/').pop())) return /[*?]/.test(text) ? '' : text;
   if (!/^[\w.+/~-]+$/.test(head)) return `${head} *`;
   if (tokens.length > 2 && THREE_PAIR.has(`${head} ${tokens[1]}`)) {
     return `${tokens.slice(0, 3).join(' ')} *`;
@@ -311,8 +343,8 @@ export function commandSavePattern(segment) {
 /** Path-ish resource, relative to cwd when it is inside (opencode keeps
  *  project-relative resources so a rule survives a moved checkout). */
 function pathResource(path, cwd) {
-  const target = resolvePath(cwd || process.cwd(), String(path || ''));
-  const rel = relative(cwd || process.cwd(), target);
+  const target = realPath(resolvePath(cwd || process.cwd(), String(path || '')));
+  const rel = relative(realPath(cwd || process.cwd()), target);
   const inside = rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !rel.startsWith('../'));
   return { resource: inside ? rel || '.' : target, inside, target };
 }
@@ -357,10 +389,13 @@ export function requestFor(action, args = {}, cwd = process.cwd()) {
   switch (action) {
     case 'bash': {
       const { resources, opaque } = bashResources(args.command);
+      // What is already free needs no grant; one part without a safe pattern
+      // means "always" would not keep its promise, so it is not offered.
+      const save = opaque ? [] : resources.filter((r) => !isReadOnlyBash(r)).map((r) => commandSavePattern(r));
       return {
         resources,
         opaque,
-        save: opaque ? [] : resources.map((r) => commandSavePattern(r)),
+        save: save.every(Boolean) ? [...new Set(save)] : [],
         command: String(args.command || ''),
       };
     }
@@ -432,7 +467,7 @@ export function inferredAllow(action, args = {}, cwd = process.cwd(), request = 
     }
     case 'write':
     case 'edit':
-      return Boolean(request && request.inside);
+      return Boolean(request && request.inside && !request.target.split(sep).includes('.git'));
     case 'mcp_call': {
       const server = String(args.server || '');
       return MCP_READONLY_SERVERS.has(server) && !MCP_MUTATING.test(String(args.tool || ''));
@@ -543,24 +578,28 @@ export class Grants {
         action: String(r.action),
         resource: String(r.resource || '*'),
         effect: String(r.effect),
+        ...(r.project ? { project: String(r.project) } : {}),
       }));
     const wf = parseWriteFolders(res && res.writes);
     this.writesCorrupt = Boolean(res && res.writes !== undefined && res.writes !== null && !wf);
     this.writeFolders = wf || [];
   }
 
-  rules() {
-    return this.entries;
+  /** The grants that hold in a folder: those given there, and older ones that
+   *  were given for the whole machine. */
+  rules(cwd) {
+    return this.entries.filter((e) => !e.project || !cwd || pathIsInsideDir(e.project, cwd, '/'));
   }
 
   /** Add one grant per save pattern; duplicates are ignored (opencode
-   *  onConflictDoNothing). */
-  add(action, patterns) {
+   *  onConflictDoNothing). With `project`, it holds in that folder only. */
+  add(action, patterns, project = null) {
     const added = [];
     for (const resource of patterns || []) {
       if (!resource || resource === OPAQUE) continue;
-      const entry = { action: String(action), resource: String(resource), effect: 'allow' };
-      if (this.entries.some((e) => e.action === entry.action && e.resource === entry.resource)) continue;
+      const entry = { action: String(action), resource: String(resource), effect: 'allow', ...(project ? { project } : {}) };
+      if (this.entries.some((e) => e.action === entry.action && e.resource === entry.resource
+        && (!e.project || e.project === project))) continue;
       this.entries.push(entry);
       added.push(entry);
     }
@@ -680,6 +719,7 @@ export class Policy {
     // file. Either source may be omitted.
     this.configWriteFolders = opts.configWriteFolders || [];
     this._recent = [];
+    this.unattended = false;  // set during a run nobody watches (src/runs.js)
     this.skippedTurn = false; // aider ConfirmGroup: "(S)kip all" for this turn
     this.lastWaived = null;   // floor finding overridden by yolo, for the transcript
   }
@@ -777,7 +817,8 @@ export class Policy {
    */
   decide(action, args = {}) {
     const request = requestFor(action, args, this.cwd);
-    const { resources, opaque, save } = request;
+    const { resources, opaque } = request;
+    let { save } = request;
 
     // 1. floor — computed even in `yolo`, so the transcript can say what was
     //    stepped over rather than pretending the command looked harmless.
@@ -789,9 +830,17 @@ export class Policy {
     let reason = base.rules.find(Boolean) ? null : 'no rule matched';
 
     // 2. fallback layers: they may only settle `ask` (never undo allow/deny).
+    //    In `auto` the question is what the call reaches: work that stays in
+    //    the project just runs. An "ask" the user wrote in the config is an
+    //    instruction, not a default, and is left standing.
+    const byUser = base.rules.some((r) => r && this.rules.includes(r));
+    const risk = effect === 'ask' && this.mode.risk ? this.riskIn(action, request) : null;
     if (effect === 'ask') {
       if (this.grants) {
-        const granted = resources.every((res) => this.grants.rules().some(
+        // A grant for the whole machine ("rm *", from before grants belonged
+        // to a project) never meant this particular risk.
+        const rules = this.grants.rules(this.cwd).filter((g) => !risk || g.project);
+        const granted = resources.every((res) => rules.some(
           (g) => g.effect === 'allow' && match(action, g.action) && match(res, g.resource),
         ));
         if (granted) { effect = 'allow'; reason = 'remembered'; }
@@ -799,6 +848,10 @@ export class Policy {
       if (effect === 'ask' && this.mode.infer && inferredAllow(action, args, this.cwd, request)) {
         effect = 'allow';
         reason = 'read-only';
+      }
+      if (effect === 'ask' && this.mode.risk && !byUser) {
+        if (risk) reason = risk;
+        else { effect = 'allow'; reason = 'inside the project'; }
       }
     }
 
@@ -844,11 +897,11 @@ export class Policy {
     //    run an approval-requiring session non-interactively at all).
     let unattended = false;
     let skipped = false;
-    if (effect === 'ask' && !this.interactive) {
+    if (effect === 'ask' && (!this.interactive || this.unattended)) {
       effect = 'deny';
       required = false;
       unattended = true;
-      reason = 'needs approval, and nobody is present to give it';
+      reason = `needs approval, and nobody is present to give it${reason && reason !== 'no rule matched' ? `: ${reason}` : ''}`;
     } else if (effect === 'ask' && this.skippedTurn) {
       effect = 'deny';
       required = false;
@@ -859,6 +912,9 @@ export class Policy {
     // "always allow" is only offered when there is something safe to grant
     // (opencode: no save patterns ⇒ no always button; goose hides it behind a
     // security alert).
+    //  A yes to one path elsewhere is a yes to that command, not to `cp *`.
+    const exact = risk && action === 'bash' && /outside the project|only the shell|whole project|\.git/.test(risk);
+    if (exact) save = resources.some((r) => /[*?]/.test(r)) ? [] : resources;
     const canSave = !opaque && !required && save.length > 0 && effect === 'ask';
     // A write also offers the folder it sits in: saying yes to src/app.js
     // usually means "and the rest of src", and /writes is the same promise
@@ -897,9 +953,17 @@ export class Policy {
     };
   }
 
+  /** What about this call reaches beyond the project, or null (src/risk.js). */
+  riskIn(action, request) {
+    if (action === 'bash') return riskOf(request.command, { cwd: this.cwd, folders: this.folders() });
+    if (!request.target) return null;
+    if (request.target.split(sep).includes('.git')) return 'changes files inside .git';
+    return folderCoversPath([this.cwd, tmpdir(), ...this.folders()], request.target) ? null : 'outside the project';
+  }
+
   /** Persist an "always allow" answer for a decision. */
   remember(decision) {
     if (!this.grants || !decision.save.length) return [];
-    return this.grants.add(decision.action, decision.save);
+    return this.grants.add(decision.action, decision.save, this.cwd);
   }
 }
