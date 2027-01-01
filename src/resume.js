@@ -13,7 +13,7 @@
 import { execFile } from 'node:child_process';
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve, relative, isAbsolute, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -588,17 +588,16 @@ export async function discoverSessions(
   return all;
 }
 
-/**
- * Resume from the newest discovered session for `cwd`.
- * Returns { candidate, data } or null.
- */
-export async function resumeLatest(cwd = process.cwd(), sessionsDir, home) {
-  const candidates = await discoverSessions(cwd, sessionsDir, home);
-  for (const c of candidates) {
+/** The newest session that can be loaded and has messages, as
+ *  { candidate, data }, or null. `filter` is a source or a part of the id. */
+export async function firstSession(candidates, filter = '') {
+  const wanted = String(filter || '').trim().toLowerCase();
+  for (const candidate of candidates) {
+    if (wanted && candidate.source !== wanted && !String(candidate.id).toLowerCase().includes(wanted)) continue;
     try {
-      const data = await c.load();
-      if (data.messages?.length) return { candidate: c, data };
-    } catch { /* try next */ }
+      const data = await candidate.load();
+      if (data.messages?.length) return { candidate, data };
+    } catch { /* try the next one */ }
   }
   return null;
 }

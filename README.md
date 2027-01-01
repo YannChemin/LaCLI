@@ -103,7 +103,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.11_all.deb
+sudo dpkg -i dist/lacli_0.3.12_all.deb
 lacli
 ```
 
@@ -784,6 +784,7 @@ moments. They are read at startup, and only from there: a project cannot bring i
 
 ```
 bin/lacli.js      entry point
+src/paths.js      what a path means: home folder, links, inside or outside a folder
 src/theme.js      GNOME theme detection + live monitoring
 src/config.js     providers, config persistence, model discovery
 src/llm.js        streaming chat (OpenAI-compatible + Anthropic)
@@ -802,6 +803,7 @@ src/commands.js   slash commands
 src/risk.js       what a shell command reaches: what `auto` asks about
 src/app.js        wiring, keys, messages, sessions
 src/agent.js      system prompt, agent loop, retries
+src/toolcalls.js  what happens with each tool call: may it run, run it, answer
 src/runs.js       unattended runs: /goal, /todo, check and review
 src/compaction.js keeping the conversation inside the window
 src/approvals.js  approval prompt, questions, plans, modes

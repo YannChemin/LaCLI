@@ -15,7 +15,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import { safeSegment } from './approval.js';
-import { pathIsInsideDir } from './tools.js';
+import { expandHome, pathIsInsideDir } from './paths.js';
 
 /** Stands for text only the shell will know: $(...), unknown variables. */
 const UNKNOWN = '\u0000';
@@ -64,7 +64,7 @@ export function readShell(text, { cwd = process.cwd(), vars = {} } = {}) {
     if (w.length || writes.length) out.push({ words: w, writes, cwd: state.cwd });
     if (w[0] === 'cd' || w[0] === 'pushd') {
       const to = w.slice(1).find((a) => !a.startsWith('-')) ?? homedir();
-      state.cwd = to.includes(UNKNOWN) || state.cwd === null ? null : resolve(state.cwd, tilde(to));
+      state.cwd = to.includes(UNKNOWN) || state.cwd === null ? null : resolve(state.cwd, expandHome(to));
     }
     words = [];
     writes = [];
@@ -169,8 +169,6 @@ export function readShell(text, { cwd = process.cwd(), vars = {} } = {}) {
   pushCommand();
   return out;
 }
-
-const tilde = (p) => (p === '~' || p.startsWith('~/') ? homedir() + p.slice(1) : p);
 
 /** Programs that only run another one: what counts is the other one. */
 const WRAPPERS = new Set(['timeout', 'time', 'nice', 'ionice', 'nohup', 'setsid', 'stdbuf', 'env', 'command', 'exec', 'xargs', 'builtin', 'mmrun']);
@@ -283,7 +281,7 @@ export function riskOf(command, { cwd = process.cwd(), folders = [], depth = 0 }
 
   for (const [n, { words, writes, cwd: here }] of list.entries()) {
     const place = (path) => {
-      const p = tilde(path);
+      const p = expandHome(path);
       if (p.startsWith(UNKNOWN) || (here === null && !p.startsWith('/'))) return null; // only the shell knows
       return resolve(here ?? cwd, p.split(UNKNOWN)[0]);
     };

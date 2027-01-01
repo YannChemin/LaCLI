@@ -12,16 +12,16 @@
 // ---------------------------------------------------------------------------
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 
-import { formatDuration, lastLines, writeSlot } from './jobs.js';
 import { isContextOverflow } from './context.js';
+import { formatDuration, lastLines, writeSlot } from './jobs.js';
 import { paint } from './theme.js';
 import {
-  TODO_FORMAT, TODO_TEMPLATE, CONVERT_REQUEST, findTodo, parseTodo, readTodo, progress, nextItem, checkTodo,
-  lostLines, markItem, runInstructions,
+  checkTodo, CONVERT_REQUEST, findTodo, lostLines, markItem, nextItem, parseTodo, progress, readTodo,
+  runInstructions, TODO_FORMAT, TODO_TEMPLATE,
 } from './todo.js';
 
 const BACKUP_DIR = join(homedir(), '.local', 'share', 'lacli', 'todo-backups');

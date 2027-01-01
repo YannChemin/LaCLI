@@ -10,7 +10,8 @@ import { parseArgs } from '../src/cli.js';
 import { Grants, Policy, commandSavePattern, floorHit } from '../src/policy.js';
 import { riskOf } from '../src/risk.js';
 import { parseVerdict } from '../src/runs.js';
-import { pathIsInsideDir, runTool } from '../src/tools.js';
+import { pathIsInsideDir } from '../src/paths.js';
+import { runTool } from '../src/tools.js';
 import { Undo } from '../src/undo.js';
 import {
   CLEARED, compactCeiling, pruneToolOutput, windowFromModelEntry,

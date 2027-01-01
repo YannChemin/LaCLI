@@ -12,8 +12,13 @@
 // ---------------------------------------------------------------------------
 
 import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import {
+  chmodSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, symlinkSync,
+  unlinkSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+
+import { resolveFrom } from './paths.js';
 
 const MAX_STEPS = 20;
 const MAX_FILE = 5 * 1024 * 1024;
@@ -78,7 +83,7 @@ export class Undo {
     this.pending = null;
     try {
       if (!path) return;
-      const file = canonical(resolve(cwd, path));
+      const file = canonical(resolveFrom(cwd, path));
       this.pending = { file, before: stateOf(file), label };
     } catch { /* unreadable or too large: the tool will say so */ }
   }

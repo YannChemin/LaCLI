@@ -1,68 +1,42 @@
-import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-
 // ---------------------------------------------------------------------------
 // GNOME theme detection: LaCLI follows the running desktop, live.
 //   - gsettings color-scheme ('prefer-dark' | 'prefer-light' | 'default')
 //   - GTK theme name (dark variants => dark)
 //   - live change notifications via gsettings monitor (GNOME session)
-// Falls back to $LACLI_THEME, then TERM_PROGRAM background hints.
+// $LACLI_THEME comes before all of it.
 // ---------------------------------------------------------------------------
+
+import { execFileSync, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 const DARK_HINTS = /(dark|adwaita-?dark|grayscale-?s|negative|black)/i;
 const LIGHT_HINTS = /(light|adwaita(?!-dark)|default|white)/i;
 
-function gsettingsGet(key) {
-  try {
-    return execFileSync('gsettings', ['get', key], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 1500,
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
 function detectFromGnome() {
-  const scheme = gsettingsGet('org.gnome.desktop.interface color-scheme');
-  if (scheme === "'prefer-dark'" || scheme === 'prefer-dark') return 'dark';
-  if (scheme === "'prefer-light'" || scheme === 'prefer-light') return 'light';
-
-  const gtk = gsettingsGet('org.gnome.desktop.interface gtk-theme');
-  if (gtk) {
-    const name = gtk.replace(/'/g, '');
-    if (DARK_HINTS.test(name)) return 'dark';
-    if (LIGHT_HINTS.test(name) && !DARK_HINTS.test(name)) return 'light';
-  }
-  return null;
+  const scheme = gnomeSetting('color-scheme');
+  if (scheme === 'prefer-dark') return 'dark';
+  if (scheme === 'prefer-light') return 'light';
+  const gtk = gtkThemeName() || '';
+  if (DARK_HINTS.test(gtk)) return 'dark';
+  return LIGHT_HINTS.test(gtk) ? 'light' : null;
 }
 
+/** What the user asked for in the environment; the desktop does not count then. */
 function detectFromEnv() {
   const forced = process.env.LACLI_THEME;
-  if (forced === 'dark' || forced === 'light') return forced;
-  // Terminal background-color hints (iTerm / VTE style) are unreliable;
-  // only honor an explicit override here.
-  return null;
+  return forced === 'dark' || forced === 'light' ? forced : null;
 }
 
-/**
- * Start watching the GNOME color-scheme. Calls onChange('dark'|'light')
- * whenever the desktop theme flips. Returns a stop() function.
- */
-function gsettingsGetAny(schema, key) {
-  return gsettingsGet(`${schema} ${key}`);
-}
-
-function readGnomeSetting(schema, key) {
+/** A desktop setting without its quotes, or null. */
+function gnomeSetting(key) {
   try {
-    return execFileSync('gsettings', ['get', schema, key], {
+    return unquote(execFileSync('gsettings', ['get', 'org.gnome.desktop.interface', key], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1500,
-    }).trim();
+    })) || null;
   } catch {
     return null;
   }
@@ -75,20 +49,14 @@ function unquote(s) {
   return t;
 }
 
-function gtkThemeName() {
-  return unquote(readGnomeSetting('org.gnome.desktop.interface', 'gtk-theme')) || null;
-}
+const gtkThemeName = () => gnomeSetting('gtk-theme');
 
-function gnomeAccent() {
-  return unquote(readGnomeSetting('org.gnome.desktop.interface', 'accent-color')) || null;
-}
+const gnomeAccent = () => gnomeSetting('accent-color');
 
-function monospaceFont() {
-  return unquote(readGnomeSetting('org.gnome.desktop.interface', 'monospace-font-name')) || null;
-}
+const monospaceFont = () => gnomeSetting('monospace-font-name');
 
 function themeFingerprint() {
-  return [detectFromGnome() ?? detectFromEnv() ?? 'dark', gtkThemeName() || '', gnomeAccent() || ''].join('|');
+  return [detectFromEnv() ?? detectFromGnome() ?? 'dark', gtkThemeName() || '', gnomeAccent() || ''].join('|');
 }
 
 function parseHexColor(v) {
@@ -253,7 +221,6 @@ export function paletteFromGnome(mode) {
 
   const bgC = colors.window_bg_color || colors.theme_bg_color || colors.view_bg_color || base.bg;
   const fgC = colors.window_fg_color || colors.theme_fg_color || colors.view_fg_color || base.fg;
-  const baseBg = colors.view_bg_color || colors.theme_base_color || bgC;
   const dim = colors.theme_unfocused_fg_color
     ? ensureContrast(colors.theme_unfocused_fg_color, bgC, 1.5)
     : mix(fgC, bgC, 0.45);
@@ -290,6 +257,10 @@ export function paletteFromGnome(mode) {
   return palette;
 }
 
+/**
+ * Start watching the GNOME color-scheme. Calls onChange('dark'|'light')
+ * whenever the desktop theme flips. Returns a stop() function.
+ */
 export function watchGnomeTheme(onChange) {
   let stopped = false;
   let proc = null;
@@ -306,7 +277,7 @@ export function watchGnomeTheme(onChange) {
 
   const emit = () => {
     if (stopped) return;
-    const mode = detectFromGnome() ?? detectFromEnv();
+    const mode = detectFromEnv() ?? detectFromGnome();
     if (mode) onChange(mode);
   };
 
@@ -316,7 +287,7 @@ export function watchGnomeTheme(onChange) {
       if (stopped) return;
       buffer += chunk.toString();
       let idx;
-      while ((idx = buffer.indexOf('\\n')) >= 0) {
+      while ((idx = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, idx).trim();
         buffer = buffer.slice(idx + 1);
         if (!line) continue;
@@ -335,7 +306,7 @@ export function watchGnomeTheme(onChange) {
     const fp = themeFingerprint();
     if (fp !== last) {
       last = fp;
-      const mode = detectFromGnome() ?? detectFromEnv();
+      const mode = detectFromEnv() ?? detectFromGnome();
       if (mode) onChange(mode);
     }
   }, 3000);
@@ -349,7 +320,7 @@ export function watchGnomeTheme(onChange) {
 }
 
 export function detectTheme() {
-  return detectFromGnome() ?? detectFromEnv() ?? 'dark';
+  return detectFromEnv() ?? detectFromGnome() ?? 'dark';
 }
 
 // ---------------------------------------------------------------------------
@@ -396,7 +367,7 @@ export function themeFor(mode) {
 
 // Truecolor helpers ---------------------------------------------------------
 
-export function hexToRgb(hex) {
+function hexToRgb(hex) {
   const h = hex.replace('#', '');
   return [
     parseInt(h.slice(0, 2), 16),
@@ -429,7 +400,6 @@ export const RESET = '\x1b[0m';
 export const BOLD = '\x1b[1m';
 export const DIM = '\x1b[2m';
 export const ITALIC = '\x1b[3m';
-export const INVERSE = '\x1b[7m';
 
 /** Paint text with a palette role. */
 export function paint(role, text, palette, opts = {}) {
@@ -440,36 +410,4 @@ export function paint(role, text, palette, opts = {}) {
   if (opts.italic) s += ITALIC;
   if (opts.bg) s += bg(opts.bg);
   return s + text + RESET;
-}
-
-// ---------------------------------------------------------------------------
-// Config: ~/.config/lacli/config.json (JSON, comments stripped)
-// ---------------------------------------------------------------------------
-
-export const CONFIG_DIR = process.env.XDG_CONFIG_HOME
-  ? join(process.env.XDG_CONFIG_HOME, 'lacli')
-  : join(homedir(), '.config', 'lacli');
-
-export const CONFIG_PATH = join(CONFIG_DIR, 'config.json');
-
-// Remembered "always allow" approvals live beside the hand-written config, in a
-// file the program owns (goose keeps permission.yaml separate for the same
-// reason: a machine-written grant list must never clobber a user's settings).
-export const PERMISSIONS_PATH = join(CONFIG_DIR, 'permissions.json');
-
-export function loadConfigFile() {
-  try {
-    if (!existsSync(CONFIG_PATH)) return {};
-    const raw = readFileSync(CONFIG_PATH, 'utf8');
-    // strip // line comments for friendliness
-    const cleaned = raw.replace(/^\s*\/\/.*$/gm, '');
-    return JSON.parse(cleaned);
-  } catch {
-    return {};
-  }
-}
-
-export function saveConfigFile(cfg) {
-  mkdirSync(CONFIG_DIR, { recursive: true });
-  writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
 }

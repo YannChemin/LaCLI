@@ -1,9 +1,15 @@
-import { readFileSync, realpathSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync, mkdtempSync } from 'node:fs';
-import { basename, join, resolve, relative, dirname, sep } from 'node:path';
+// ---------------------------------------------------------------------------
+// The tools of the agent: what each one is called, takes and does. Whether a
+// call may run is decided before it gets here (src/policy.js).
+// ---------------------------------------------------------------------------
+
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
 
 import { withCheck } from './check.js';
-import { JobManager, formatDuration, readLog } from './jobs.js';
+import { formatDuration, JobManager, readLog } from './jobs.js';
+import { pathIsInsideDir, resolveFrom } from './paths.js';
 
 const MAX_OUTPUT = 20_000;      // chars kept from any tool output
 const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -21,7 +27,7 @@ const OUTSIDE = 'Error: path escapes the working directory, and its folder is no
 /** Files may be changed in the launch folder and in folders the user opened. */
 function writable(path, ctx) {
   return ctx.approved // the approval policy has already judged this very path
-    || withinCwd(path, ctx.cwd)
+    || pathIsInsideDir('.', path, ctx.cwd)
     || (ctx.writeFolders || []).some((dir) => pathIsInsideDir(dir, path, ctx.cwd));
 }
 
@@ -43,10 +49,6 @@ function jobReport(jobs, id) {
   if (!job) return `Error: no job ${id}. Known jobs: ${jobs.list().map((j) => j.id).join(', ') || 'none'}`;
   if (job.ended) job.reported = true; // the model has the result now
   return `job ${job.id} — ${jobs.describe(job)}\n$ ${job.command}\n${readLog(job.log, MAX_OUTPUT).text}`;
-}
-
-function withinCwd(p, cwd) {
-  return pathIsInsideDir('.', p, cwd);
 }
 
 const checkOptions = (ctx) => ({ checks: ctx.editChecks, signal: ctx.signal, cwd: ctx.cwd });
@@ -119,7 +121,7 @@ const tools = {
       required: ['path'],
     },
     async run(args, ctx) {
-      const p = resolve(ctx.cwd, args.path);
+      const p = resolveFrom(ctx.cwd, args.path);
       if (!existsSync(p)) return `Error: no such file: ${args.path}`;
       const st = statSync(p);
       if (st.isDirectory()) return `Error: ${args.path} is a directory`;
@@ -153,7 +155,7 @@ const tools = {
     },
     async run(args, ctx) {
       if (!writable(args.path, ctx)) return OUTSIDE;
-      const p = resolve(ctx.cwd, args.path);
+      const p = resolveFrom(ctx.cwd, args.path);
       mkdirSync(dirname(p), { recursive: true });
       const note = await withCheck(p, checkOptions(ctx), () => writeFileSync(p, args.content, 'utf8'));
       return `Wrote ${args.content.length} chars to ${args.path}${note}`;
@@ -174,7 +176,7 @@ const tools = {
     },
     async run(args, ctx) {
       if (!writable(args.path, ctx)) return OUTSIDE;
-      const p = resolve(ctx.cwd, args.path);
+      const p = resolveFrom(ctx.cwd, args.path);
       if (!existsSync(p)) return `Error: no such file: ${args.path}`;
       const content = readExact(p);
       if (content === null) return `Error: ${args.path} is not UTF-8 text, so editing it here would damage it`;
@@ -329,7 +331,7 @@ const tools = {
       required: ['pattern'],
     },
     async run(args, ctx) {
-      const target = args.path ? resolve(ctx.cwd, args.path) : ctx.cwd;
+      const target = args.path ? resolveFrom(ctx.cwd, args.path) : ctx.cwd;
       let re;
       try { re = new RegExp(args.pattern, 'g'); } catch (e) { return `Error: bad regex: ${e.message}`; }
       const out = [];
@@ -444,27 +446,6 @@ export function globToRegExp(pattern) {
   return new RegExp(`^${src}$`);
 }
 
-/** True when `path` is `dir` itself or lives under it. Both sides are resolved
- *  the same way `edit`/`write` resolve their target (tools.js exec), so the
- *  answer is about the real file rather than the string the model typed — a
- *  `..` that climbs out, or an absolute path that never lived inside, is seen
- *  for what it is. */
-export function pathIsInsideDir(dir, path, cwd = process.cwd()) {
-  const base = realPath(resolve(cwd, String(dir || '.')));
-  const target = realPath(resolve(cwd, String(path || '')));
-  const rel = relative(base, target);
-  return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..');
-}
-
-/** Where an absolute path really leads: a link inside the project may point
- *  out of it. The part that does not exist yet is kept as it is. */
-export function realPath(path) {
-  for (let dir = path, rest = ''; ; rest = join(basename(dir), rest), dir = dirname(dir)) {
-    try { return join(realpathSync(dir), rest).replace(/(.)\/$/, '$1'); } catch { /* not there yet: try its parent */ }
-    if (dirname(dir) === dir) return path;
-  }
-}
-
 export const TOOL_DEFS = Object.values(tools).map((t) => ({
   name: t.name,
   description: t.description,
@@ -475,7 +456,9 @@ export async function runTool(name, argsJson, ctx) {
   const tool = tools[name];
   if (!tool) return `Error: unknown tool "${name}"`;
   let args;
-  try { args = JSON.parse(argsJson || '{}'); } catch { return `Error: invalid JSON arguments`; }
+  try { args = JSON.parse(argsJson || '{}'); } catch { return 'Error: invalid JSON arguments'; }
+  const missing = (tool.parameters.required || []).filter((key) => args?.[key] === undefined);
+  if (missing.length) return `Error: ${name} needs ${missing.join(' and ')}`;
   try {
     return await tool.run(args, ctx);
   } catch (err) {

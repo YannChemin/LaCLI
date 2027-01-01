@@ -28,7 +28,11 @@ bin/lacli.js          entry shim; resolves src/app.js (repo or /usr/lib/lacli)
 src/app.js            App class: wiring, key dispatch, onSubmit, sessions
                       (~/.local/share/lacli/sessions/). The rest of App is in
                       class mixins, `(Base) => class extends Base`:
-src/agent.js            system prompt, agentLoop, turn, retries, job notices
+src/agent.js            system prompt, agentLoop, turn() and its steps (request, afterFailure,
+                        afterRefusal, askForRest), retries, job notices
+src/toolcalls.js        what happens with each tool call: ownTool (signals, questions),
+                        mayRun (rules, `before` hooks, approval, repeats), execute or
+                        finishHelper, and the answer to the model
 src/runs.js             unattended runs: /goal, /todo, check command, review
 src/compaction.js       window discovery, pruning, handover summaries
 src/approvals.js        approval modal, ask_user, present_plan, modes, /writes
@@ -60,6 +64,9 @@ src/renderer.js       full-screen redraw engine: transcript, wrapped prompt,
                       completion popup, streaming text, status line
 src/context.js        context accounting: token estimate, per-model window table,
                       overflow-error parsing, compact threshold
+src/paths.js          the only place that says what a path means: `~` and $HOME, links, inside or
+                      outside a folder. Never resolve a path of the model in another way:
+                      the approval must be about the same file as the tool
 src/theme.js          palettes (dark/light), truecolor SGR helpers
                       (paint/fg/bg), GNOME theme detection + live watch via
                       `gsettings monitor`
@@ -95,6 +102,7 @@ test/explore.test.js  the helper: what it may do, endings, side by side, Esc
 test/notes.test.js   notes of subfolders
 test/hooks.test.js   hooks: the setting, matching, refusing, formatters, done
 test/fake.js          the scripted model server and an App without a screen
+scripts/cache-test.mjs  by hand only: measures whether a provider's prompt cache works
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen
 scripts/build-deb.sh  builds dist/lacli_<ver>_all.deb with plain dpkg-deb
@@ -193,7 +201,7 @@ feeds `t._dispatch` directly — no pty needed).
   `providers`). Env overrides: `LACLI_*` (see `config.js`); `LACLI_DETAILS=1`
   starts with tool output expanded, `LACLI_MODE` picks an approval mode and
   `LACLI_CONTEXT_WINDOW` forces a window size. Remembered approvals live in
-  the sibling `permissions.json` (`theme.js` exports `PERMISSIONS_PATH`),
+  the sibling `permissions.json` (`config.js` exports `PERMISSIONS_PATH`),
   written atomically by `Grants`/`grantsStore` in `src/policy.js` and never
   reset when the file cannot be parsed.
 - Approval decision order (`App.confirmTool` → `Policy.decide` in
@@ -349,7 +357,7 @@ feeds `t._dispatch` directly — no pty needed).
   in `this.messages`. `this.messages` holds only user/assistant/tool turns.
 - Tool results: content is capped at 20 000 chars (long command output keeps its
   start and its end, and the log file stays available);
-  transcript display at 600 chars (`turn()` truncates the *shown* copy,
+  transcript display at 600 chars (`toolcalls.js` truncates the *shown* copy,
   the full output goes back to the model). Displayed output is rolled up by
   default (`appendTool`), with `/details` / `ctrl+t` to expand.
 - Busy indicator: `setBusy(true, 'thinking')` for the agent loop;
@@ -435,6 +443,8 @@ dpkg-buildpackage -us -uc -b    # debhelper route (needs debhelper, fakeroot)
   (`// --- name ---`) separate areas of a file.
 - Error messages shown to the user go through `renderer.appendText(paint(...))`
   with palette roles (`err`, `warn`, `dim`, `accent`), never bare strings.
+- Each file starts with a banner that says what it is for, then the imports: node's
+  own, a blank line, ours, both sorted by file.
 - Comments explain *why*, not *what*; the codebase favors short dense
   functions over abstractions.
 - Keep additions consistent with the zen ethos: fewer files, fewer options,

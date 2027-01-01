@@ -11,8 +11,8 @@
 
 import { spawn } from 'node:child_process';
 import {
-  closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, readdirSync,
-  renameSync, rmSync, rmdirSync, statSync, writeFileSync,
+  closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, rmSync,
+  statSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 

@@ -3,13 +3,11 @@
 // ---------------------------------------------------------------------------
 
 import { CONFIG_PATH, PERMISSIONS_PATH } from './config.js';
-import { changePreview } from './agent.js';
+import { describeWriteFolders, folderCoversPath, modeNamed, MODES, normalizeWriteFolder } from './policy.js';
 import { renderMarkdown } from './renderer.js';
 import { LineEditor } from './terminal.js';
 import { paint } from './theme.js';
-import {
-  MODES, modeNamed, describeWriteFolders, folderCoversPath, normalizeWriteFolder,
-} from './policy.js';
+import { changePreview } from './toolcalls.js';
 
 export const Approvals = (Base) => class extends Base {
   /** Ask (once per session) whether writes under the launch folder should stop

@@ -8,8 +8,9 @@
 // ---------------------------------------------------------------------------
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+
+import { resolveFrom } from './paths.js';
 
 /** The format, as the model and the user both read it. */
 export const TODO_FORMAT = `TODO.md format:
@@ -89,7 +90,7 @@ export function findTodo(dir) {
 /** Path of the TODO.md a message talks about, when that file exists. */
 export function todoFileIn(text, cwd) {
   const m = /(?:^|[\s"'`(])((?:[^\s"'`()]*\/)?)todo\.md(?![\w/])/i.exec(String(text || ''));
-  return m && findTodo(resolve(cwd, m[1].replace(/^~(?=\/)/, homedir())));
+  return m && findTodo(resolveFrom(cwd, m[1]));
 }
 
 export const mentionsTodo = (text) => /(?:^|[^\w])todo\.md(?![\w/])/i.test(String(text || ''));

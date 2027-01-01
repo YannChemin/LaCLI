@@ -15,9 +15,9 @@ import { join } from 'node:path';
 import { CLEARED, compactCeiling, contextLimitFromError, contextWindowFor, estimateTokens, isContextOverflow, pruneToolOutput } from './context.js';
 import { projectNotes } from './instructions.js';
 import { JobManager, readLog } from './jobs.js';
-import { chatStream, LLMError, TRUNCATED } from './llm.js';
-import { Policy, inferredAllow, requestFor } from './policy.js';
-import { TOOL_DEFS, runTool } from './tools.js';
+import { chatStream, isTransient, TRUNCATED, withoutThinking } from './llm.js';
+import { inferredAllow, Policy, requestFor } from './policy.js';
+import { runTool, TOOL_DEFS } from './tools.js';
 
 const MAX_STEPS = 30;
 const MAX_REPORT = 16_000;
@@ -62,7 +62,7 @@ const DEFS = TOOL_DEFS.filter((d) => LOOKING.has(d.name)).map((d) => (d.name !==
 export function refusal(policy, name, args) {
   if (!LOOKING.has(name)) return 'you have no such tool';
   const request = requestFor(name, args, policy.cwd);
-  if (!inferredAllow(name, args, policy.cwd, request)) {
+  if (!inferredAllow(name, args, request)) {
     return name === 'bash' ? 'only simple commands that are known to read only can run here; use read, grep or glob, or split the command' : 'this may change something';
   }
   // "Ask me" is no permission, and there is nobody to ask.
@@ -118,7 +118,7 @@ export async function explore(cfg, task, { cwd, rules = [], window = 0, signal, 
     if (m.role === 'user') m.content += `\n\n${text}`; else messages.push({ role: 'user', content: text });
   };
   const end = (failed = '') => {
-    const text = last.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    const text = withoutThinking(last);
     const report = text.length > MAX_REPORT ? `${text.slice(0, MAX_REPORT)}\n… [report cut]` : text;
     if (!failed && report) return { report, steps, calls, failed };
     return { report: `Error: the helper did not finish: ${failed || 'it sent no report'}.${report ? ` Its last words, not checked by it:\n${report}` : ''}`, steps, calls, failed: failed || 'no report' };
@@ -158,7 +158,7 @@ export async function explore(cfg, task, { cwd, rules = [], window = 0, signal, 
           for (const m of messages) if (m.role === 'tool' && m.content.length > 400) m.content = CLEARED;
           continue;
         }
-        const again = err instanceof LLMError && (err.retryable || [408, 429, 500, 502, 503, 504, 529].includes(err.status));
+        const again = isTransient(err);
         if (!again || retries >= (cfg.maxRetries ?? 4)) return end(err.message.slice(0, 300));
         retries += 1;
         onCall('waiting for the server');

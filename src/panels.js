@@ -7,8 +7,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { copyToClipboard } from './clipboard.js';
-import { CONFIG_PATH, EFFORTS, anthropicKeySource } from './config.js';
-import { detectTheme, paletteFromGnome, paint } from './theme.js';
+import { anthropicKeySource, CONFIG_PATH, EFFORTS } from './config.js';
+import { detectTheme, paint, paletteFromGnome } from './theme.js';
 
 export const Panels = (Base) => class extends Base {
   cmdHelp() {

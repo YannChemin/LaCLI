@@ -9,14 +9,12 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 
-function expandHome(p) {
-  if (!p) return p;
-  if (p === '~') return homedir();
-  if (p.startsWith('~/')) return join(homedir(), p.slice(2));
-  return p.replace(/\$HOME\b/g, homedir());
-}
+import { expandHome as expandPath } from './paths.js';
+
+/** As in a shell, $HOME also counts in the middle: `--dir=$HOME/x`. */
+const expandHome = (text) => expandPath(text).replace(/\$HOME\b/g, () => homedir());
 
 function which(cmd) {
   const paths = (process.env.PATH || '').split(':');
@@ -40,13 +38,12 @@ function firstExisting(paths) {
  * config: { command?: string[] , cwd?: string, env?: object }
  * Returns { command, args, cwd, env } or throws.
  */
-export function resolveServerLaunch(name, config = {}) {
+function resolveServerLaunch(name, config = {}) {
   if (Array.isArray(config.command) && config.command.length) {
     const [cmd, ...args] = config.command.map((s) => expandHome(String(s)));
     return { command: cmd, args, cwd: expandHome(config.cwd) || process.cwd(), env: config.env || {} };
   }
 
-  const home = homedir();
   // Built-in defaults for the known local tools.
   const defs = {
     grassgis: () => {
@@ -91,7 +88,7 @@ export function resolveServerLaunch(name, config = {}) {
   throw new Error(`MCP server "${name}" not found (no command configured and no known install)`);
 }
 
-export const DEFAULT_MCP_SERVERS = {
+const DEFAULT_MCP_SERVERS = {
   grassgis: { enabled: true, note: 'GRASS GIS knowledge/toolbox (read-only)' },
   debtool: { enabled: true, note: 'Debian package/command discovery (read-only)' },
   geovision: { enabled: true, note: 'Offline Earth imagery understanding (read-only)' },
@@ -191,7 +188,7 @@ export class McpManager {
     await rpc.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'lacli', version: '0.3.11' },
+      clientInfo: { name: 'lacli', version: '0.3.12' },
     }, 20000);
     rpc.notify('notifications/initialized', {});
     const entry = { rpc, launch, tools: null, proc };
@@ -225,21 +222,6 @@ export class McpManager {
       client.tools = res.tools || [];
     }
     return client.tools;
-  }
-
-  async listAllTools() {
-    const configs = this.serverConfigs();
-    const result = [];
-    for (const [name, cfg] of Object.entries(configs)) {
-      if (cfg.enabled === false) continue;
-      try {
-        const tools = await this.listTools(name);
-        for (const t of tools) result.push({ server: name, ...t });
-      } catch (e) {
-        result.push({ server: name, error: e.message });
-      }
-    }
-    return result;
   }
 
   async callTool(name, toolName, args = {}) {

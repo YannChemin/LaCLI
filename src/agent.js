@@ -1,19 +1,19 @@
 // ---------------------------------------------------------------------------
-// The agent loop: model requests, tool calls, job news, endings.
+// The agent loop: model requests, retries, job news, endings. What happens
+// with the tool calls of an answer is in src/toolcalls.js.
 // ---------------------------------------------------------------------------
 
 import { spawn } from 'node:child_process';
 
-import { chatStream, LLMError, TRUNCATED } from './llm.js';
+import { contextLimitFromError, estimateTokens, formatTokens, isContextOverflow } from './context.js';
+import { EXPLORE_DEF } from './explore.js';
+import { whenDone } from './hooks.js';
 import { formatDuration, lastLines } from './jobs.js';
-import { paint } from './theme.js';
-import { TODO_FORMAT, TASK_STATUS_DEF, mentionsTodo } from './todo.js';
-import { TOOL_DEFS, runTool } from './tools.js';
-import { afterTool, beforeTool, hooksFor, whenDone } from './hooks.js';
-import { folderNotes } from './instructions.js';
-import { EXPLORE_DEF, explore, sideBySide } from './explore.js';
-import { estimateTokens, contextLimitFromError, isContextOverflow, formatTokens } from './context.js';
+import { chatStream, isTransient, LLMError, TRUNCATED } from './llm.js';
 import { MAX_IDLE_REPLIES } from './runs.js';
+import { paint } from './theme.js';
+import { mentionsTodo, TASK_STATUS_DEF, TODO_FORMAT } from './todo.js';
+import { TOOL_DEFS } from './tools.js';
 
 const SYSTEM_PROMPT = `You are LaCLI, a concise terminal coding agent. You read, write and edit files, run commands and search code.
 
@@ -57,9 +57,6 @@ const PRESENT_PLAN_DEF = {
   },
 };
 
-/** Tools that can change files nobody names. */
-const COMMANDS = new Set(['bash', 'mcp_call']);
-
 /** Optional parts of a request, in words (OPTIONAL in src/llm.js). */
 const REFUSED = {
   history: 'earlier reasoning back', effort: 'an effort setting', thinking: 'a thinking setting',
@@ -68,30 +65,7 @@ const REFUSED = {
 
 // Consecutive replies LaCLI will ask the model to finish or repeat by itself.
 const MAX_NUDGES = 2;
-// What a refusal says back to the model. Goose's DECLINED_RESPONSE exists
-// because a bare "denied" makes a model retry with a variation forever; opencode
-// does the same with a CorrectedError ("the user declined this tool call").
-const DECLINED_RESPONSE = 'The user declined this tool call. Do not retry it or reword it to get around the decline. '
-  + 'If there is no alternative way to continue, say what you needed and stop.';
-const DENIED_PREFIX = 'This action is not available in the current approval mode, so it was not attempted. '
-  + 'Do not retry it or reword it to get around the restriction.';
-
-export function toolOutputLines(text, palette) {
-  const shown = text.length > 600 ? text.slice(0, 600) + '\n…' : text;
-  return shown.split('\n').map((l) => paint('dim', `  │ ${l}`, palette));
-}
-
-/** The lines an edit takes out and puts in, for a look at it. */
-export function changePreview(args, palette, max = 12) {
-  const side = (text, mark, role) => {
-    const lines = String(text ?? '').split('\n');
-    return [
-      ...lines.slice(0, max).map((l) => paint(role, `  │ ${mark} ${l}`, palette)),
-      ...(lines.length > max ? [paint('dim', `  │   … ${lines.length - max} more lines`, palette)] : []),
-    ];
-  };
-  return [...side(args?.old_string, '-', 'err'), ...side(args?.new_string, '+', 'accent2')];
-}
+const isJson = (text) => { try { JSON.parse(text || '{}'); return true; } catch { return false; } };
 
 export const Agent = (Base) => class extends Base {
   /** What the model is told about the current posture, so it does not keep
@@ -353,292 +327,144 @@ export const Agent = (Base) => class extends Base {
     }
   }
 
+  /** One step: a request, and the tool calls in its answer. Returns 'continue'
+   *  when another step should follow, 'done' or 'interrupted'. */
   async turn(attempt = 0) {
     if (attempt === 0) await this.makeRoom().catch((err) => this.orAbort(err));
     if (this.abort?.signal.aborted) return 'interrupted';
-    const { system, tools } = this.requestFrame();
-    const apiMessages = [system, ...this.messages];
-    // The server counts the system prompt and the tool schemas too, and neither
-    // is in this.messages: carry their size as a constant on top of its number.
-    this.ctx.overhead = estimateTokens([apiMessages[0]])
-      + Math.ceil(JSON.stringify(tools || []).length / 4);
-    const sentCount = this.messages.length;
-
-    let textBuf = '';
-    let toolCalls = [];
-    let streamed = false;
-    let stop = null;
-    let why = '';
-    let native = null;
-
-    try {
-      for await (const ev of chatStream(this.cfg, {
-        messages: apiMessages,
-        tools,
-        signal: this.abort.signal,
-      })) {
-        if (ev.type === 'text') {
-          if (!streamed) { this.renderer.beginStream(); streamed = true; }
-          textBuf += ev.text;
-          this.renderer.streamChunk(ev.text);
-        } else if (ev.type === 'tool_calls') {
-          toolCalls.push(...ev.tool_calls);
-        } else if (ev.type === 'tool_call') {
-          toolCalls.push(ev.tool_call);
-        } else if (ev.type === 'stop') {
-          stop = ev.reason;
-          why = ev.detail || '';
-        } else if (ev.type === 'native') {
-          native = ev.native;
-        } else if (ev.type === 'refused') {
-          this.renderer.appendText(paint('dim', `  (this server does not take ${REFUSED[ev.name]}: going on without)`, this.palette));
-        } else if (ev.type === 'usage') {
-          this.countUsage(ev.usage);
-          if (ev.usage.prompt_tokens) {
-            // The true size of a true prompt. Everything appended after this
-            // request is the only part the estimate has to carry.
-            this.ctx.reported = ev.usage.prompt_tokens;
-            this.ctx.reportedAt = sentCount;
-          }
-        }
-      }
-    } catch (err) {
-      if (err.name === 'AbortError') {
-        this.renderer.endStream(); // commit partial text before the note
-        this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
-        return 'interrupted';
-      }
-      if (await this.retryPause(err)) return this.turn(attempt);
-      if (this.abort?.signal.aborted) return 'interrupted';
-      // The other failure an over-long transcript causes: the server said no to
-      // the size of it. Believe the number in its message, shrink, send once.
-      if (err instanceof LLMError && this.cfg.autoCompact && isContextOverflow(err.message)) {
-        this.renderer.endStream();
-        this.learnWindow(
-          contextLimitFromError(err.message)
-          || Math.floor((this.ctx.window || this.contextUsed()) * 0.8),
-          { store: Boolean(contextLimitFromError(err.message)) },
-        );
-        const shrank = attempt === 0 && await this.compact({ auto: true, overflow: true });
-        if (shrank) {
-          this.renderer.appendText(paint('dim', `  ↻ prompt did not fit ${
-            formatTokens(this.ctx.window)} tokens — compacted and retrying`, this.palette));
-          return this.turn(1);
-        }
-        this.renderer.appendText(paint('dim', `  (window taken as ${
-          formatTokens(this.ctx.window)} — /compact when you can)`, this.palette));
-      }
-      throw err;
-    }
-
+    let reply;
+    try { reply = await this.request(); } catch (err) { return this.afterFailure(err, attempt); }
     this.renderer.endStream();
-    streamed = false;
-
     this.retries = 0;
 
-    // The provider declined to answer. Asking again gets the same answer, and a
-    // tool call in such a reply may be half of one.
-    if (stop === 'refusal' || stop === 'content_filter') {
-      if (textBuf.trim()) this.messages.push({ role: 'assistant', content: textBuf });
-      this.renderer.appendText(paint('warn', `  ■ the provider declined this request${why ? `: ${why}` : ''} — rephrase it, or switch with /model`, this.palette));
-      if (this.run) this.pauseRun('the provider declined the request');
-      return 'done';
-    }
-
-    // A reply cut off by the output limit, or an empty one, is not the end of
-    // the task: ask for the rest instead of stopping without a word.
-    const truncated = TRUNCATED.has(stop);
-    const isJson = (s) => { try { JSON.parse(s || '{}'); return true; } catch { return false; } };
-    const cutCall = truncated && toolCalls.some((tc) => !isJson(tc.function.arguments));
-    if (cutCall) toolCalls = []; // half a command must never run
-    if (!toolCalls.length && (truncated || !textBuf.trim())) {
-      if (textBuf.trim() || cutCall) {
-        this.messages.push({ role: 'assistant', content: textBuf || '(tool call cut off)' });
-      }
-      if (textBuf.trim()) this.transcriptLog.push({ role: 'assistant', text: textBuf });
-      const what = truncated ? 'the reply was cut off by the output limit' : 'the model sent an empty reply';
-      if (this.nudges >= MAX_NUDGES) {
-        this.renderer.appendText(paint('warn', `  ■ stopped: ${what} ${MAX_NUDGES + 1} times in a row`, this.palette));
-        this.endRun('failed', what);
-        return 'done';
-      }
-      this.nudges += 1;
-      this.renderer.appendText(paint('dim', `  ↻ ${what} — asking for the rest`, this.palette));
-      this.addNote(`[Automatic message from LaCLI, not typed by the user] ${
-        cutCall ? 'Your tool call was cut off by the output limit and was not run. Send it again in smaller parts.'
-          : truncated ? 'Your reply was cut off by the output limit. Continue exactly where it stopped.'
-            : 'Your last reply was empty. Continue the task, or say briefly that it is finished.'}`);
-      return 'continue';
-    }
+    const { text, native } = reply;
+    if (reply.stop === 'refusal' || reply.stop === 'content_filter') return this.afterRefusal(reply);
+    // Half a command must never run.
+    const truncated = TRUNCATED.has(reply.stop);
+    const cutCall = truncated && reply.toolCalls.some((tc) => !isJson(tc.function.arguments));
+    const toolCalls = cutCall ? [] : reply.toolCalls;
+    if (!toolCalls.length && (truncated || !text.trim())) return this.askForRest({ text, truncated, cutCall });
     this.nudges = 0;
 
-    const assistantMsg = { role: 'assistant', content: textBuf || null };
-    if (toolCalls.length) assistantMsg.tool_calls = toolCalls;
-    if (native) assistantMsg.native = native; // for the model that wrote it, see src/llm.js
-    this.messages.push(assistantMsg);
-    if (textBuf) this.transcriptLog.push({ role: 'assistant', text: textBuf });
+    this.messages.push({
+      role: 'assistant', content: text || null,
+      ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+      ...(native ? { native } : {}), // for the model that wrote it, see src/llm.js
+    });
+    if (text) this.transcriptLog.push({ role: 'assistant', text });
 
     if (!toolCalls.length) {
       if (!this.run) return 'done';
       this.run.idle += 1;
       return this.keepGoing();
     }
-
     // A step with real work in it shows the TODO run is alive.
     const working = toolCalls.some((tc) => tc.function.name !== 'task_status');
     if (this.run) {
       this.run.idle = working ? 0 : this.run.idle + 1;
       if (working) this.run.worked = true;
     }
-    let signal = null;
-    const helpers = new Map(); // explore calls under way, by call
-
-    // Execute tools.
-    for (const [at, tc] of toolCalls.entries()) {
-      const name = tc.function.name;
-      let args;
-      try { args = JSON.parse(tc.function.arguments || '{}'); } catch { args = {}; }
-      const summary = this.toolSummary(name, args);
-
-      // A signal to LaCLI, not an action: nothing to approve.
-      if (name === 'task_status') {
-        const [text, result] = this.run ? this.taskStatus(args || {}) : ['No run is active.', null];
-        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: text });
-        signal = result || signal;
-        continue;
-      }
-
-      if (name === 'ask_user' || name === 'present_plan') {
-        const [text, result] = name === 'ask_user' ? await this.askUser(args || {}) : await this.presentPlan(args || {});
-        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: text });
-        signal = result || signal;
-        continue;
-      }
-
-      const decision = this.policy.decide(name, args);
-
-      // Refuse a tool the policy has taken away without ever asking (opencode
-      // hides it, so reaching it means the model tried something unavailable).
-      if (decision.effect === 'deny') {
-        this.messages.push({
-          role: 'tool', tool_call_id: tc.id,
-          content: `${DENIED_PREFIX}${decision.reason ? ` (${decision.reason})` : ''}`,
-        });
-        this.transcriptLog.push({ role: 'tool', text: `denied: ${summary} — ${decision.reason || 'denied'}` });
-        this.renderer.appendText(paint('dim', `  ⊘ ${summary} — denied (${decision.reason || 'policy'})`, this.palette));
-        if (decision.unattended && this.run?.refused) {
-          const line = `${summary.split('\n')[0].slice(0, 140)} — ${decision.reason.replace(/^.*?: /, '')}`;
-          if (!this.run.refused.includes(line)) this.run.refused.push(line);
-        }
-        continue;
-      }
-
-      const reason = await beforeTool(this.cfg.hooks, name, args, { cwd: this.cwd, signal: this.abort?.signal });
-      if (this.abort?.signal.aborted) {
-        this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
-        return 'interrupted';
-      }
-      if (reason) {
-        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: `Not run: a hook of the user refuses this call. Do not look for a way around it. It says:\n${reason}` });
-        this.transcriptLog.push({ role: 'tool', text: `refused by a hook: ${summary}\n${reason.slice(0, 600)}` });
-        this.renderer.appendText(paint('warn', `  ⊘ ${summary} — refused by a hook: ${reason.split('\n')[0].slice(0, 200)}`, this.palette));
-        continue;
-      }
-
-      let approved = decision.effect === 'allow';
-      if (!approved) approved = await this.confirmTool(name, summary, args, decision);
-      if (!approved) {
-        // Say so: a modal that vanishes with no trace reads as a hung agent.
-        this.renderer.appendText(paint('dim', `  ⊘ ${summary} — ${
-          this.policy.skippedTurn ? 'skipped for this turn' : 'declined'}`, this.palette));
-        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: this.declined() });
-        this.transcriptLog.push({ role: 'tool', text: `denied: ${summary}` });
-        continue;
-      }
-
-      // Same call three times in a row with nobody watching: stop treating it
-      // as routine and ask (goose RepetitionInspector, opencode V1 doom_loop).
-      // Only silently-allowed calls are counted: an ask the human answered is
-      // already a human in the loop, and yolo asks nothing at all.
-      const quiet = approved && decision.effect === 'allow' && this.policy.watchesRepeats();
-      if (quiet && this.policy.noteRepeat(decision.key)) {
-        if (this.policy.unattended || !this.policy.interactive) {
-          this.messages.push({ role: 'tool', tool_call_id: tc.id, content: 'Not run: this is the same call for the third time in a row, and its result will not change. Look at the earlier results and try something else.' });
-          this.renderer.appendText(paint('dim', `  ⊘ ${summary} — third identical call, skipped`, this.palette));
-          continue;
-        }
-        const again = await this.confirmTool(name, summary, args, {
-          ...decision, required: true, save: [], reason: 'repeated identical call',
-        });
-        if (!again) {
-          this.renderer.appendText(paint('dim', `  ⊘ ${summary} — declined`, this.palette));
-          this.messages.push({ role: 'tool', tool_call_id: tc.id, content: this.declined() });
-          this.transcriptLog.push({ role: 'tool', text: `denied: ${summary}` });
-          continue;
-        }
-      }
-
-      if (name === 'explore') {
-        if (!helpers.has(tc)) this.startHelpers(toolCalls.slice(at), helpers);
-        const res = await helpers.get(tc).catch((err) => this.orAbort(err));
-        if (!res || this.abort?.signal.aborted) {
-          this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
-          return 'interrupted';
-        }
-        const head = `${summary.slice(0, 200)} (${res.calls.length} calls in ${res.steps} steps)`;
-        this.renderer.appendTool(paint(res.failed ? 'warn' : 'dim', `  ⚙ ${head}`, this.palette),
-          [...res.calls.slice(0, 40).map((c) => paint('dim', `  │ · ${c}`, this.palette)), ...toolOutputLines(res.report, this.palette)]);
-        this.transcriptLog.push({ role: 'tool', text: `${head}\n${res.report.slice(0, 600)}` });
-        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: res.report + await this.hooksAfter(name, args, res.report) });
-        this.updateStatus();
-        continue;
-      }
-
-      const waived = this.policy.lastWaived;
-      if (name === 'write' || name === 'edit') this.undo?.keep(this.cwd, args?.path, this.goal);
-      const before = COMMANDS.has(name) ? await this.snapshot() : null;
-      const output = await runTool(name, tc.function.arguments, {
-        cwd: this.cwd, jobs: this.jobs, signal: this.abort?.signal, goal: this.goal, epoch: this.jobEpoch,
-        writeFolders: this.policy.folders(), approved: true, editChecks: this.cfg.editChecks,
-      });
-      // Before /undo looks: what a formatter does belongs to the change.
-      const hooked = await this.hooksAfter(name, args, output);
-      if (name === 'write' || name === 'edit') this.undo?.written();
-      if (before) await this.noteChanges(before);
-      this.updateStatus();
-      const shown = output.length > 600 ? output.slice(0, 600) + '\n…' : output;
-      const lines = toolOutputLines(output, this.palette);
-      if (name === 'edit' && !output.startsWith('Error')) lines.push(...changePreview(args, this.palette));
-      if (waived) {
-        lines.unshift(paint('warn', `  │ ⚠ yolo ran this despite: ${waived}`, this.palette));
-        this.policy.lastWaived = null;
-      }
-      this.renderer.appendTool(
-        paint('dim', `  ⚙ ${summary}`, this.palette),
-        lines,
-      );
-      this.transcriptLog.push({ role: 'tool', text: `${summary}\n${shown}` });
-      const notes = this.cfg.instructions === false ? { text: '', files: [] } : folderNotes(name, args, {
-        cwd: this.cwd, messages: this.messages, window: this.ctx.window, allowed: (file) => this.policy.opensFreely(file),
-      });
-      if (notes.files.length) this.renderer.appendText(paint('dim', `  instructions: ${notes.files.join(', ')}`, this.palette));
-      this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output + hooked + notes.text });
-      // Esc during a tool stops here; repairToolCalls answers the other calls.
-      if (this.abort?.signal.aborted) {
-        this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
-        return 'interrupted';
-      }
-    }
-    if (signal === 'review') return this.review();
-    if (!signal && this.run?.idle >= MAX_IDLE_REPLIES) return this.keepGoing();
-    return signal || 'continue';
+    const result = await this.runToolCalls(toolCalls);
+    if (result === 'review') return this.review();
+    if (!result && this.run?.idle >= MAX_IDLE_REPLIES) return this.keepGoing();
+    return result || 'continue';
   }
 
-  /** Run the user's hooks after a tool call; returns what the model is told. */
-  async hooksAfter(name, args, output) {
-    const { text, lines } = await afterTool(this.cfg.hooks, name, args, output, { cwd: this.cwd, signal: this.abort?.signal });
-    for (const line of lines) this.renderer.appendText(paint(line.startsWith('hook failed') ? 'warn' : 'dim', `  ${line}`, this.palette));
-    return text;
+  /** Send the conversation and show the answer as it comes in. Returns
+   *  { text, toolCalls, stop, why, native }. */
+  async request() {
+    const { system, tools } = this.requestFrame();
+    // The server counts the system prompt and the tool schemas too, and neither
+    // is in this.messages: carry their size as a constant on top of its number.
+    this.ctx.overhead = estimateTokens([system]) + Math.ceil(JSON.stringify(tools).length / 4);
+    const sentCount = this.messages.length;
+    const reply = { text: '', toolCalls: [], stop: null, why: '', native: null };
+    let streamed = false;
+
+    for await (const ev of chatStream(this.cfg, { messages: [system, ...this.messages], tools, signal: this.abort.signal })) {
+      if (ev.type === 'text') {
+        if (!streamed) { this.renderer.beginStream(); streamed = true; }
+        reply.text += ev.text;
+        this.renderer.streamChunk(ev.text);
+      } else if (ev.type === 'tool_calls') {
+        reply.toolCalls.push(...ev.tool_calls);
+      } else if (ev.type === 'tool_call') {
+        reply.toolCalls.push(ev.tool_call);
+      } else if (ev.type === 'stop') {
+        reply.stop = ev.reason;
+        reply.why = ev.detail || '';
+      } else if (ev.type === 'native') {
+        reply.native = ev.native;
+      } else if (ev.type === 'refused') {
+        this.renderer.appendText(paint('dim', `  (this server does not take ${REFUSED[ev.name]}: going on without)`, this.palette));
+      } else if (ev.type === 'usage') {
+        this.countUsage(ev.usage);
+        if (ev.usage.prompt_tokens) {
+          // The true size of a true prompt. Everything appended after this
+          // request is the only part the estimate has to carry.
+          this.ctx.reported = ev.usage.prompt_tokens;
+          this.ctx.reportedAt = sentCount;
+        }
+      }
+    }
+    return reply;
+  }
+
+  /** A request failed: stop, try again, or make the conversation fit. Throws
+   *  what none of that helps against. */
+  async afterFailure(err, attempt) {
+    if (err.name === 'AbortError') return this.interrupted();
+    if (await this.retryPause(err)) return this.turn(attempt);
+    if (this.abort?.signal.aborted) return 'interrupted';
+    if (!(err instanceof LLMError) || !this.cfg.autoCompact || !isContextOverflow(err.message)) throw err;
+
+    // The server said no to the size of the conversation. Believe the number
+    // in its message, shrink, send once.
+    this.renderer.endStream();
+    const stated = contextLimitFromError(err.message);
+    this.learnWindow(stated || Math.floor((this.ctx.window || this.contextUsed()) * 0.8), { store: Boolean(stated) });
+    if (attempt === 0 && await this.compact({ auto: true, overflow: true })) {
+      this.renderer.appendText(paint('dim', `  ↻ prompt did not fit ${formatTokens(this.ctx.window)} tokens — compacted and retrying`, this.palette));
+      return this.turn(1);
+    }
+    this.renderer.appendText(paint('dim', `  (window taken as ${formatTokens(this.ctx.window)} — /compact when you can)`, this.palette));
+    throw err;
+  }
+
+  /** The provider declined to answer. Asking again gets the same answer, and a
+   *  tool call in such a reply may be half of one. */
+  afterRefusal({ text, why }) {
+    if (text.trim()) this.messages.push({ role: 'assistant', content: text });
+    this.renderer.appendText(paint('warn', `  ■ the provider declined this request${why ? `: ${why}` : ''} — rephrase it, or switch with /model`, this.palette));
+    if (this.run) this.pauseRun('the provider declined the request');
+    return 'done';
+  }
+
+  /** A reply cut off by the output limit, or an empty one, is not the end of
+   *  the task: ask for the rest instead of stopping without a word. */
+  askForRest({ text, truncated, cutCall }) {
+    if (text.trim() || cutCall) this.messages.push({ role: 'assistant', content: text || '(tool call cut off)' });
+    if (text.trim()) this.transcriptLog.push({ role: 'assistant', text });
+    const what = truncated ? 'the reply was cut off by the output limit' : 'the model sent an empty reply';
+    if (this.nudges >= MAX_NUDGES) {
+      this.renderer.appendText(paint('warn', `  ■ stopped: ${what} ${MAX_NUDGES + 1} times in a row`, this.palette));
+      this.endRun('failed', what);
+      return 'done';
+    }
+    this.nudges += 1;
+    this.renderer.appendText(paint('dim', `  ↻ ${what} — asking for the rest`, this.palette));
+    this.addNote(`[Automatic message from LaCLI, not typed by the user] ${
+      cutCall ? 'Your tool call was cut off by the output limit and was not run. Send it again in smaller parts.'
+        : truncated ? 'Your reply was cut off by the output limit. Continue exactly where it stopped.'
+          : 'Your last reply was empty. Continue the task, or say briefly that it is finished.'}`);
+    return 'continue';
+  }
+
+  /** Say on the screen that the user stopped it. */
+  interrupted() {
+    this.renderer.endStream(); // commit partial text before the note
+    this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
+    return 'interrupted';
   }
 
   /** It is the user's turn: run their hooks for that, without waiting. */
@@ -658,66 +484,11 @@ export const Agent = (Base) => class extends Base {
     this.usage.cached = (this.usage.cached || 0) + (u.cached_tokens || 0);
   }
 
-  /** Start the explore call that is due and those right after it, side by side.
-   *  Only those that need no answer of the user; one that does starts alone. */
-  startHelpers(calls, helpers) {
-    const due = [];
-    for (const tc of calls) {
-      if (tc.function.name !== 'explore') break;
-      if (due.length && (this.policy.decide('explore', {}).effect !== 'allow' || hooksFor(this.cfg.hooks?.before, 'explore', {}, this.cwd).length)) break;
-      due.push(tc);
-    }
-    const doing = new Map();
-    const show = (tc, text) => {
-      if (text) doing.set(tc, text); else doing.delete(tc);
-      const many = doing.size > 1 ? `${doing.size} helpers, ` : '';
-      this.renderer.setBusy(true, doing.size ? `exploring · ${many}${[...doing.values()].at(-1).slice(0, 70)}` : 'thinking');
-    };
-    const runs = sideBySide(due.map((tc) => async () => {
-      let task = '';
-      try { task = String(JSON.parse(tc.function.arguments || '{}')?.task || '').trim(); } catch { /* as if it had none */ }
-      if (!task) return { report: 'Error: explore needs a task', calls: [], steps: 0, failed: 'no task' };
-      show(tc, 'starting');
-      try {
-        return await explore(this.cfg, task, {
-          cwd: this.cwd, rules: this.cfg.permissionRules || [], window: this.ctx.window, signal: this.abort?.signal,
-          before: (tool, args) => beforeTool(this.cfg.hooks, tool, args, { cwd: this.cwd, signal: this.abort?.signal }),
-          onCall: (text) => show(tc, text), onUsage: (u) => this.countUsage(u),
-        });
-      } finally { show(tc, ''); }
-    }));
-    due.forEach((tc, i) => { runs[i].catch(() => {}); helpers.set(tc, runs[i]); });
-  }
-
-  /** The project before or after a command, for /undo. */
-  async snapshot() {
-    const state = await this.snapshots?.capture();
-    if (this.snapshots?.off && !this.snapshotsOffSaid) {
-      this.snapshotsOffSaid = true;
-      this.renderer.appendText(paint('dim', `  /undo covers only the write and edit tools here: ${this.snapshots.off}`, this.palette));
-    }
-    return state ?? null;
-  }
-
-  async noteChanges(before) {
-    const after = await this.snapshot();
-    if (!after) return;
-    try { this.undo.command(await this.snapshots.diff(before, after), this.goal); } catch { /* then /undo does not know of it */ }
-  }
-
-  /** What a refusal tells the model, with the user's own words if there are any. */
-  declined() {
-    const why = this.declineNote;
-    this.declineNote = '';
-    return why ? `The user declined this tool call and says: ${why}` : DECLINED_RESPONSE;
-  }
-
   /** After a failed request: wait and return true when it is worth sending
    *  again. An unattended run is patient, since nobody is there to retry. */
   async retryPause(err) {
     const patient = Boolean(this.run) && !this.converting;
-    const status = err.status || 0;
-    const again = err.retryable || [408, 429, 500, 502, 503, 504, 529].includes(status)
+    const again = isTransient(err)
       || (patient && !(err instanceof LLMError) && err.message === 'fetch failed');
     const limit = this.cfg.maxRetries ?? (patient ? 12 : 4);
     if (!again || this.retries >= limit) return false;
@@ -743,25 +514,6 @@ export const Agent = (Base) => class extends Base {
       spawn('notify-send', ['-a', 'LaCLI', `LaCLI: ${title}`, String(text).slice(0, 200)], { stdio: 'ignore', detached: true })
         .on('error', () => {}).unref();
     } catch { /* no desktop */ }
-  }
-
-  toolSummary(name, args) {
-    switch (name) {
-      case 'read': return `read ${args.path}`;
-      case 'write': return `write ${args.path} (${(args.content || '').length} chars)`;
-      case 'edit': return `edit ${args.path}`;
-      case 'bash': return `bash${args.background ? ' (background)' : ''}: ${args.command}`;
-      case 'glob': return `glob ${args.pattern}`;
-      case 'grep': return `grep /${args.pattern}/`;
-      case 'job_output': return `job output ${args.job ?? ''}`.trim();
-      case 'job_wait': return `job wait ${args.job}`;
-      case 'job_kill': return `job kill ${args.job}`;
-      case 'explore': return `explore: ${String(args.task || '').split('\n')[0]}`;
-      case 'mcp_servers': return 'mcp servers';
-      case 'mcp_tools': return `mcp tools ${args.server || ''}`.trim();
-      case 'mcp_call': return `mcp ${args.server || ''}.${args.tool || ''}`;
-      default: return name;
-    }
   }
 
   handleError(err) {

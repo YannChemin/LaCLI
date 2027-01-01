@@ -1,6 +1,6 @@
 {
   "name": "lacli",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "LaCLI — an unlicensed, zen-minimal terminal coding agent that adapts to your GNOME theme.",
   "type": "module",
   "license": "Unlicense",

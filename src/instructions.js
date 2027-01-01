@@ -10,11 +10,12 @@
 // ---------------------------------------------------------------------------
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir, platform } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { platform } from 'node:os';
+import { dirname, join, relative, sep } from 'node:path';
 
+import { CONFIG_PATH } from './config.js';
+import { resolveFrom } from './paths.js';
 import { readShell } from './risk.js';
-import { CONFIG_PATH } from './theme.js';
 
 const NAMES = ['AGENTS.md', 'CLAUDE.md'];
 const MAX_NOTES = 30_000;
@@ -55,7 +56,7 @@ const isInside = (path, dir) => path === dir || path.startsWith(dir.endsWith(sep
 /** The files a tool call used, and the folders a command worked in. Searches
  *  do not count: looking through a folder is not working in it. */
 export function placesUsed(name, args, cwd) {
-  const full = (path, base = cwd) => resolve(base, String(path).replace(/^~(?=\/|$)/, homedir()));
+  const full = (path, base = cwd) => resolveFrom(base, path);
   if (['read', 'write', 'edit'].includes(name)) {
     const file = full(args?.path ?? '');
     return { files: isFile(file) ? [file] : [], dirs: [] };

@@ -5,29 +5,30 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 
-import { Agent, toolOutputLines } from './agent.js';
+import { Agent } from './agent.js';
 import { Approvals } from './approvals.js';
+import { bashCompleter, buildCommands, exToSlash, exWrites, slashCompleter } from './commands.js';
 import { Compaction, WINDOWS_FILE } from './compaction.js';
+import { Config, PERMISSIONS_PATH } from './config.js';
 import { PlainRenderer } from './headless.js';
 import { projectNotes } from './instructions.js';
-import { Panels } from './panels.js';
-import { Runs } from './runs.js';
-import { Snapshots, pruneSnapshots } from './snapshot.js';
-import { Undo } from './undo.js';
-import { Terminal, LineEditor } from './terminal.js';
-import { Renderer, renderMarkdown } from './renderer.js';
-import { detectTheme, watchGnomeTheme, paletteFromGnome, paint, RESET } from './theme.js';
-import { Config, PERMISSIONS_PATH } from './config.js';
 import { JobManager, metaMonitorSlots } from './jobs.js';
-import { todoFileIn, findTodo, readTodo, progress } from './todo.js';
-import { setMcpManager } from './tools.js';
-import { buildCommands, slashCompleter, bashCompleter, exToSlash, exWrites } from './commands.js';
 import { McpManager } from './mcp.js';
-import { discoverSessions } from './resume.js';
-import { Policy, Grants, grantsStore, parseWriteFolders } from './policy.js';
+import { Panels } from './panels.js';
+import { Grants, grantsStore, parseWriteFolders, Policy } from './policy.js';
+import { Renderer, renderMarkdown } from './renderer.js';
+import { discoverSessions, firstSession } from './resume.js';
+import { Runs } from './runs.js';
+import { pruneSnapshots, Snapshots } from './snapshot.js';
+import { LineEditor, Terminal } from './terminal.js';
+import { detectTheme, paint, paletteFromGnome, RESET, watchGnomeTheme } from './theme.js';
+import { findTodo, progress, readTodo, todoFileIn } from './todo.js';
+import { ToolCalls, toolOutputLines } from './toolcalls.js';
+import { setMcpManager } from './tools.js';
+import { Undo } from './undo.js';
 
 export { parseArgs, startApp } from './cli.js';
 export { shrinkForSummary } from './compaction.js';
@@ -35,7 +36,8 @@ export { shrinkForSummary } from './compaction.js';
 const SESSIONS_DIR = join(homedir(), '.local', 'share', 'lacli', 'sessions');
 const SNAPSHOTS_DIR = join(homedir(), '.local', 'share', 'lacli', 'snapshots');
 const JOBS_DIR = join(homedir(), '.local', 'share', 'lacli', 'jobs');
-export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
+
+export class App extends Panels(Approvals(Runs(Agent(ToolCalls(Compaction(Object)))))) {
   constructor(opts = {}) {
     super();
     this.opts = opts;
@@ -49,7 +51,8 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     this.mcp = new McpManager(() => this.cfg.file || {});
     setMcpManager(this.mcp);
     this.term = new Terminal({ onResize: () => this.renderer?.draw() });
-    this.themeMode = opts.theme || detectTheme();
+    this.themeOverride = ['dark', 'light'].includes(opts.theme) ? opts.theme : null; // then the desktop does not count
+    this.themeMode = this.themeOverride || detectTheme();
     this.palette = paletteFromGnome(this.themeMode);
     // Tool output is rolled up by default so file dumps never flood the
     // screen. Toggle with /details or Ctrl+T; config "details": true or
@@ -551,20 +554,9 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     if (!this.sessionCandidates.length) {
       this.sessionCandidates = await discoverSessions(this.cwd, SESSIONS_DIR);
     }
-    const f = (filter || '').trim().toLowerCase();
-    const pool = f
-      ? this.sessionCandidates.filter((c) => c.source === f || String(c.id).toLowerCase().includes(f))
-      : this.sessionCandidates;
-    for (const c of pool) {
-      try {
-        const data = await c.load();
-        if (data.messages?.length) {
-          this.applySession(c, data);
-          return;
-        }
-      } catch { /* try next */ }
-    }
-    this.renderer.appendText(paint('err', `  no resumable session${f ? ` matching "${f}"` : ''} for ${this.cwd}`, p));
+    const found = await firstSession(this.sessionCandidates, filter);
+    if (found) { this.applySession(found.candidate, found.data); return; }
+    this.renderer.appendText(paint('err', `  no resumable session${filter ? ` matching "${filter}"` : ''} for ${this.cwd}`, p));
   }
 
   sessionFile() {
@@ -649,23 +641,12 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     const opt = this.opts.resume || this.opts.continue;
     const auto = this.opts.noResume ? false : Boolean(this.cfg.file?.autoResume);
     if (!opt && !auto) return;
-    const filter = typeof opt === 'string' ? opt.toLowerCase() : null;
+    const filter = typeof opt === 'string' ? opt : '';
 
     try {
       this.sessionCandidates = await discoverSessions(this.cwd, SESSIONS_DIR);
-      const pool = filter
-        ? this.sessionCandidates.filter((c) => c.source === filter
-          || String(c.id).toLowerCase().includes(filter))
-        : this.sessionCandidates;
-      for (const c of pool) {
-        try {
-          const data = await c.load();
-          if (data.messages?.length) {
-            this.applySession(c, data);
-            return;
-          }
-        } catch { /* try next */ }
-      }
+      const found = await firstSession(this.sessionCandidates, filter);
+      if (found) { this.applySession(found.candidate, found.data); return; }
       if (filter) {
         this.renderer.appendText(paint('dim', `  no resumable session matching "${filter}" in ${this.cwd}`, this.palette));
       } else {

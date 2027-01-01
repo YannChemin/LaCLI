@@ -1,10 +1,47 @@
-import { readFileSync } from 'node:fs';
+// ---------------------------------------------------------------------------
+// The user's settings: the config file, the providers and their keys, and what
+// a setting is when nothing is said about it.
+// ---------------------------------------------------------------------------
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readHooks } from './hooks.js';
-import { loadConfigFile, saveConfigFile, CONFIG_PATH, PERMISSIONS_PATH } from './theme.js';
-import { modeNamed, expandPermissions, DEFAULT_MODE } from './policy.js';
+
 import { windowFromModelEntry } from './context.js';
+import { readHooks } from './hooks.js';
+import { DEFAULT_MODE, expandPermissions, modeNamed } from './policy.js';
+
+// ---------------------------------------------------------------------------
+// Config: ~/.config/lacli/config.json (JSON, comments stripped)
+// ---------------------------------------------------------------------------
+
+const CONFIG_DIR = process.env.XDG_CONFIG_HOME
+  ? join(process.env.XDG_CONFIG_HOME, 'lacli')
+  : join(homedir(), '.config', 'lacli');
+
+export const CONFIG_PATH = join(CONFIG_DIR, 'config.json');
+
+// Remembered "always allow" approvals live beside the hand-written config, in a
+// file the program owns (goose keeps permission.yaml separate for the same
+// reason: a machine-written grant list must never clobber a user's settings).
+export const PERMISSIONS_PATH = join(CONFIG_DIR, 'permissions.json');
+
+function loadConfigFile() {
+  try {
+    if (!existsSync(CONFIG_PATH)) return {};
+    const raw = readFileSync(CONFIG_PATH, 'utf8');
+    // strip // line comments for friendliness
+    const cleaned = raw.replace(/^\s*\/\/.*$/gm, '');
+    return JSON.parse(cleaned);
+  } catch {
+    return {};
+  }
+}
+
+function saveConfigFile(cfg) {
+  mkdirSync(CONFIG_DIR, { recursive: true });
+  writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+}
 
 // ---------------------------------------------------------------------------
 // Provider registry. Every provider speaks either the OpenAI chat-completions
@@ -391,5 +428,3 @@ export class Config {
     return groups.flat();
   }
 }
-
-export { CONFIG_PATH, PERMISSIONS_PATH };

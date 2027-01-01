@@ -12,10 +12,9 @@
 // ---------------------------------------------------------------------------
 
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { resolve } from 'node:path';
 
 import { runCommand } from './check.js';
+import { resolveFrom } from './paths.js';
 import { match, requestFor } from './policy.js';
 import { TOOL_DEFS } from './tools.js';
 
@@ -54,7 +53,7 @@ export function readHooks(setting) {
 }
 
 const fileOf = (name, args, cwd) => (FILE_TOOLS.has(name) && args?.path
-  ? resolve(cwd, String(args.path).replace(/^~(?=\/|$)/, homedir())) : '');
+  ? resolveFrom(cwd, args.path) : '');
 
 /** The hooks for a tool call. A pattern is compared with what a permission
  *  rule sees (each part of a command line, a path in the project, server:tool),

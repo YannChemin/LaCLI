@@ -5,15 +5,12 @@
 // everything in place, so flipping GNOME dark/light is seamless.
 // ---------------------------------------------------------------------------
 
-import {
-  themeFor, paletteFromGnome, paint, fg, bg, mix, RESET, BOLD, DIM, ITALIC,
-} from './theme.js';
+import { BOLD, fg, ITALIC, paint, paletteFromGnome, RESET } from './theme.js';
 
 const SGR_RE = /\x1b\[[0-9;]*m/y;
 const CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/y;
 const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/y;
 const ESC_RE = /\x1b[()][0-9A-Za-z]|\x1b[=>]/y;
-const ANSI_LEN = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>]/g;
 const RESET_SGR = '\x1b[0m';
 const CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
 
@@ -189,11 +186,6 @@ export class Renderer {
     this.repaintAll();
   }
 
-  refreshPalette() {
-    this.p = paletteFromGnome(this.mode);
-    this.repaintAll();
-  }
-
   // --- transcript -----------------------------------------------------------
 
   /** Append raw (already-styled) lines to the transcript. `follow: false`
@@ -250,11 +242,6 @@ export class Renderer {
     for (const b of this.blocks) if (b.type === 'tool') b.expanded = this.details;
     this._rebuild();
     this.draw();
-  }
-
-  toggleDetails() {
-    this.setDetails(!this.details);
-    return this.details;
   }
 
   /** Expand or roll up only the most recent tool block. */
@@ -361,8 +348,8 @@ export class Renderer {
     const width = Math.max(20, t.cols - 1);
 
     const promptBlock = this._renderPrompt(width);
-    const completionBlock = this.completion ? this._renderCompletion(width) : [];
-    const statusBlock = this.statusText ? [this._renderStatus(width)] : [];
+    const completionBlock = this.completion ? this._renderCompletion() : [];
+    const statusBlock = this.statusText ? [this._renderStatus()] : [];
     let streamBlock = [];
     if (this._streamBuf) {
       // Render the live buffer as markdown (goose-style: re-render the safe
@@ -430,7 +417,7 @@ export class Renderer {
 
     for (const line of streamBlock) place(line);
     if (this.busy) {
-      place(this._renderBusy(width));
+      place(this._renderBusy());
     }
     for (const line of completionBlock) place(line);
     // Separator delineates transcript/output (above) from input (below).
@@ -513,7 +500,7 @@ export class Renderer {
     return out.length ? out : [prefixFirst];
   }
 
-  _renderCompletion(width) {
+  _renderCompletion() {
     const p = this.p;
     const { items, index } = this.completion;
     const out = [];
@@ -531,13 +518,13 @@ export class Renderer {
     return out;
   }
 
-  _renderBusy(width) {
+  _renderBusy() {
     const p = this.p;
     const label = this.busyLabel || 'thinking';
     return paint('dim', `  ◐ ${label}  (esc to interrupt)`, p, { italic: true });
   }
 
-  _renderStatus(width) {
+  _renderStatus() {
     const p = this.p;
     return paint('dim', `  ${this.statusText}`, p);
   }

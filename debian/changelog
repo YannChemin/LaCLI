@@ -1,3 +1,15 @@
+lacli (0.3.12) unstable; urgency=medium
+
+  * read, write and edit understand ~ and $HOME. They used to make a folder
+    named "~" in the project, and the approval was about that folder.
+  * The desktop's dark or light setting is really read: without LACLI_THEME
+    or --theme, LaCLI was always dark. A change is seen at once.
+  * A tool call without an argument it needs gets a clear message.
+  * Code: the tool calls have their own file (src/toolcalls.js), paths have
+    one meaning everywhere (src/paths.js), unused code is gone.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 12:39:21 +0100
+
 lacli (0.3.11) unstable; urgency=medium
 
   * Bell and desktop notifications are off by default; "notify": true in the

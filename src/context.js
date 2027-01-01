@@ -30,7 +30,7 @@ export function estimateTokens(messages = []) {
  *  Ordered: first match on the model id wins. Values are the *input* capacity
  *  people actually deploy these models with; a wrong guess is corrected the
  *  first time the server complains (see contextLimitFromError). */
-export const CONTEXT_TABLE = [
+const CONTEXT_TABLE = [
   [/claude-(2|3|instant)|claude-(opus|sonnet|haiku)-4(-[015])?(-\d{8})?$/i, 200000],
   [/claude.*(opus|sonnet|haiku|fable|mythos)/i, 1000000],
   [/\bgpt-4\.1(nano|-mini)?\b/i, 1000000],

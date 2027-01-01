@@ -2,10 +2,11 @@
 // Slash commands. All start with "/". Kept small on purpose — zen.
 // ---------------------------------------------------------------------------
 
-import { READONLY_COMMANDS, GIT_READ_SUBCOMMANDS } from './approval.js';
-import { MODES } from './policy.js';
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
+
+import { GIT_READ_SUBCOMMANDS, READONLY_COMMANDS } from './approval.js';
+import { MODES } from './policy.js';
 
 // Greenlisted read-only command names (sorted) and their one-line descriptions.
 const CMD_NAMES = READONLY_COMMANDS.map(([name]) => name).sort();
@@ -177,12 +178,12 @@ export const EX_COMMANDS = new Map([
 /** Ex commands whose name promises a write: `:wq`/`:x` flush the transcript
  *  first, because in vim those keys write. Plain `:q` discards, exactly as it
  *  looks. */
-export const EX_WRITES = new Set(['wq', 'wq!', 'x', 'xit']);
+const EX_WRITES = new Set(['wq', 'wq!', 'x', 'xit']);
 
 const EX_RE = /^:([A-Za-z][A-Za-z_!?-]*)(?:\s+([\s\S]*))?$/;
 
 /** The command word of a `:cmd` line, lowercased, or null if it is not one. */
-export function exWord(text) {
+function exWord(text) {
   const m = EX_RE.exec(String(text ?? '').trim());
   return m ? m[1].toLowerCase() : null;
 }

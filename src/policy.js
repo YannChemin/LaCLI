@@ -29,11 +29,12 @@
 // ---------------------------------------------------------------------------
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, relative, resolve as resolvePath, sep } from 'node:path';
-import { isReadOnlyBash, commandSegments } from './approval.js';
+import { tmpdir } from 'node:os';
+import { dirname, relative, sep } from 'node:path';
+
+import { commandSegments, isReadOnlyBash } from './approval.js';
+import { pathIsInsideDir, realPath, resolveFrom } from './paths.js';
 import { isScratch, programs, riskOf, unwrap } from './risk.js';
-import { pathIsInsideDir, realPath } from './tools.js';
 
 // ---------------------------------------------------------------------------
 // Matcher — opencode packages/core/src/util/wildcard.ts
@@ -131,9 +132,6 @@ const ALL_ASK = [{ action: '*', resource: '*', effect: 'ask' }];
 const JOB_TOOLS = ['job_output', 'job_wait', 'job_kill'];
 // `explore` only reads, by its own gates (src/explore.js).
 const READS = ['read', 'glob', 'grep', 'explore', 'mcp_servers', 'mcp_tools', ...JOB_TOOLS];
-/** Actions that change something on disk and whose resources are absolute
- *  paths — the only ones a write folder can speak to. */
-const WRITE_ACTIONS = new Set(['write', 'edit', 'bash']);
 
 export const MODES = [
   {
@@ -205,7 +203,7 @@ export const MODES = [
 
 // goose keeps `chat` as a deserialising alias for Approve; LaCLI aliases the
 // words the other three agents already use.
-export const MODE_ALIASES = {
+const MODE_ALIASES = {
   smart_approve: 'guarded',
   smart: 'guarded',
   default: 'guarded',
@@ -244,7 +242,7 @@ export function modeNamed(input) {
 // read-only reasoning, this only names what must never run unnoticed.
 // ---------------------------------------------------------------------------
 
-export const FLOOR = [
+const FLOOR = [
   [/(^|[\s;|&(])rm(\s+-[a-zA-Z]+)*\s+(-[a-zA-Z]*[rf-]|.*\s)--?(no-preserve-root|recursive).*\s\/(\s|$)/, 'recursive delete from root'],
   [/(^|[\s;|&(])rm(\s+-[a-zA-Z]+)*\s+(-[a-zA-Z]+\s+)*(\/|~|\$HOME|\$\/)(\s|$)/, 'delete of a home or root path'],
   [/\brm\s+(-[a-zA-Z]+\s+)*-\w*[rf]\w*\s+\/home\b/, 'recursive delete under /home'],
@@ -294,7 +292,7 @@ export function floorHit(command) {
 /** Opaque shell (substitution, redirection, unbalanced quoting): no rule can
  *  describe it, so it can never be saved as an approval (opencode
  *  shell/permissions.ts unanalyzable branch). */
-export const OPAQUE = '<opaque command>';
+const OPAQUE = '<opaque command>';
 
 function bashResources(command) {
   const segs = commandSegments(command);
@@ -344,17 +342,16 @@ export function commandSavePattern(segment) {
 /** Path-ish resource, relative to cwd when it is inside (opencode keeps
  *  project-relative resources so a rule survives a moved checkout). */
 function pathResource(path, cwd) {
-  const target = realPath(resolvePath(cwd || process.cwd(), String(path || '')));
+  const target = realPath(resolveFrom(cwd || process.cwd(), path));
   const rel = relative(realPath(cwd || process.cwd()), target);
   const inside = rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !rel.startsWith('../'));
   return { resource: inside ? rel || '.' : target, inside, target };
 }
 
-/** The folder a path lives in (`''` when it is the launch folder itself). */
 /** The folder a path sits in, without touching the disk (a new file has no
  *  dirname() answer yet). Stops at the launch folder — above it there is
  *  nothing to offer. */
-export function parentDir(resource) {
+function parentDir(resource) {
   const text = String(resource || '');
   const cut = text.lastIndexOf('/');
   return cut > 0 ? text.slice(0, cut) : '';
@@ -364,7 +361,7 @@ export function parentDir(resource) {
  *  config's `"writes"`. Both are *live* arrays, so `/writes` changing either
  *  one shows up in the next decision with nothing rewired — which is why the
  *  Policy holds the arrays instead of a snapshot of them. */
-export function allWriteFolders(grants, configWriteFolders) {
+function allWriteFolders(grants, configWriteFolders) {
   return [...(grants?.writeFolders || []), ...(configWriteFolders || [])];
 }
 
@@ -447,7 +444,7 @@ const MCP_READONLY_SERVERS = new Set(['grassgis', 'debtool', 'geovision', 'xerj'
 
 /** True when the classifier considers this call evidence-wise read-only or
  *  already inside the sandbox the user launched in. */
-export function inferredAllow(action, args = {}, cwd = process.cwd(), request = null) {
+export function inferredAllow(action, args = {}, request = null) {
   switch (action) {
     case 'read':
     case 'glob':
@@ -489,24 +486,11 @@ export function inferredAllow(action, args = {}, cwd = process.cwd(), request = 
 // `/writes add|remove <folder>` edits it live.
 // ---------------------------------------------------------------------------
 
-/** `~`, `~/x`, `$HOME/x` → the home directory. */
-export function expandHomeDir(p) {
-  const s = String(p || '');
-  if (s === '~' || s === '$HOME') return homedir();
-  if (s.startsWith('~/') || s.startsWith('$HOME/')) return joinPath(homedir(), s.slice(s.indexOf('/') + 1));
-  return s;
-}
-
-function joinPath(base, rest) {
-  const clean = String(rest || '').replace(/^[/\\]+/, '');
-  return clean ? resolvePath(base, clean) : base;
-}
-
 /** Absolute, `~`/env-expanded, trailing slash gone — how a folder is stored. */
 export function normalizeWriteFolder(p, cwd = process.cwd()) {
   const raw = String(p || '').trim().replace(/^["']|["']$/g, '');
   if (!raw) return '';
-  return resolvePath(cwd || process.cwd(), expandHomeDir(raw)).replace(/[/\\]+$/, '') || sep;
+  return resolveFrom(cwd || process.cwd(), raw).replace(/[/\\]+$/, '') || sep;
 }
 
 /** Parse the `writes` config key: a string, a list, or null when unusable. */
@@ -737,14 +721,6 @@ export class Policy {
     return allWriteFolders(this.grants, this.configWriteFolders);
   }
 
-  /** Would this path be allowed as a write right now — by an open folder, a
-   *  remembered grant or an authored rule? Used to decide whether there is
-   *  anything worth asking about at all. */
-  wouldAllowWrite(path) {
-    const d = this.decide('write', { path });
-    return d.effect === 'allow';
-  }
-
   /** Does the current mode let open folders authorise a write? A mode whose
    *  whole promise is "no prompts" must not be narrowed by them. */
   usesFolders() {
@@ -859,7 +835,7 @@ export class Policy {
         asked = asked.filter((res) => !granted(res));
         if (resources.every(granted)) { effect = 'allow'; reason = 'remembered'; }
       }
-      if (effect === 'ask' && !asked.length && this.mode.infer && inferredAllow(action, args, this.cwd, request)) {
+      if (effect === 'ask' && !asked.length && this.mode.infer && inferredAllow(action, args, request)) {
         effect = 'allow';
         reason = 'read-only';
       }
@@ -900,7 +876,7 @@ export class Policy {
 
     // 4. a mode that never leaves an ask standing (plan: proposes, does not do).
     //    Looking at something the user wants to be asked about is no change: ask.
-    const look = asked.length && inferredAllow(action, args, this.cwd, request) && !folderTool;
+    const look = asked.length && inferredAllow(action, args, request) && !folderTool;
     if (effect === 'ask' && this.mode.noAsk && !look) {
       effect = 'deny';
       required = false;

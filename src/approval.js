@@ -295,11 +295,6 @@ export const READONLY_COMMANDS = [
 // Fast lookup for the greenlist.
 const READONLY_NAMES = new Set(READONLY_COMMANDS.map(([name]) => name));
 
-/** True when `name` is a greenlisted read-only command. */
-export function isReadonlyCommand(name) {
-  return READONLY_NAMES.has(String(name));
-}
-
 // Read-only git subcommands (also used by prompt completion).
 export const GIT_READ_SUBCOMMANDS = [
   'log', 'status', 'branch', 'diff', 'show', 'ls-files', 'grep', 'describe',

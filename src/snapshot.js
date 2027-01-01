@@ -14,11 +14,14 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import {
+  accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
+  statfsSync, writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 
-export const LIMITS = { file: 2 * 1024 * 1024, files: 50_000, bytes: 1024 * 1024 * 1024, ms: 20_000 };
+const LIMITS = { file: 2 * 1024 * 1024, files: 50_000, bytes: 1024 * 1024 * 1024, ms: 20_000 };
 const NEVER = ['node_modules/', '.venv/', 'venv/', '__pycache__/', '.cache/'];
 const STORE = /^(\d+)-[0-9a-f]{8}$/;
 

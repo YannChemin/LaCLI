@@ -662,12 +662,12 @@ test('approval: all read-only / querying bash commands are auto-allowed', async 
 });
 
 test('approval: greenlisted read-only tools and their guards', async () => {
-  const { isReadOnlyBash, READONLY_COMMANDS, isReadonlyCommand } = await import('../src/approval.js');
+  const { isReadOnlyBash, READONLY_COMMANDS } = await import('../src/approval.js');
 
   // The greenlist is exported, sized, and drives the classifier.
   assert.ok(READONLY_COMMANDS.length > 120, 'greenlist covers the Debian read-only surface');
-  assert.ok(isReadonlyCommand('grep') && isReadonlyCommand('journalctl') && isReadonlyCommand('git'));
-  assert.ok(!isReadonlyCommand('rm') && !isReadonlyCommand('vim'));
+  const names = new Set(READONLY_COMMANDS.map(([name]) => name));
+  assert.ok(['grep', 'journalctl', 'git'].every((n) => names.has(n)) && !['rm', 'vim'].some((n) => names.has(n)));
   // unguarded greenlisted tools are auto-allowed on their own
   for (const name of ['grep', 'cat', 'ls', 'head', 'tail', 'find', 'ps', 'df', 'du', 'uname', 'date']) {
     assert.equal(isReadOnlyBash(name), true, `greenlisted command should be allowed: ${name}`);
@@ -1011,7 +1011,7 @@ test('approval: queued input runs after the current loop finishes', async () => 
 // --- cross-agent resume -----------------------------------------------------
 
 test('resume: discovers LaCLI, Claude, Vibe, Goose and Aider caches for cwd', async () => {
-  const { discoverSessions, resumeLatest } = await import('../src/resume.js');
+  const { discoverSessions, firstSession } = await import('../src/resume.js');
   const root = mkdtempSync(join(tmpdir(), 'lacli-resume-'));
   const home = join(root, 'home');
   const cwd = join(root, 'project');
@@ -1070,13 +1070,13 @@ test('resume: discovers LaCLI, Claude, Vibe, Goose and Aider caches for cwd', as
   assert.equal(found.some((c) => c.id === 'old'), false);
   assert.equal(found.find((c) => c.source === 'vibe').updated, '2026-12-03T10:00:00.000Z');
 
-  const latest = await resumeLatest(cwd, sessionsDir, home);
+  const latest = await firstSession(await discoverSessions(cwd, sessionsDir, home));
   assert.equal(latest.candidate.source, 'vibe');
   assert.deepEqual(latest.data.messages.map((m) => `${m.role}:${m.content}`), [
     'user:vibe prompt', 'assistant:vibe answer',
   ]);
 
-  const claude = await resumeLatest(cwd, sessionsDir, home);
+  const claude = await firstSession(await discoverSessions(cwd, sessionsDir, home));
   assert.ok(claude.candidate);
   const claudeCandidate = found.find((c) => c.source === 'claude');
   const claudeData = await claudeCandidate.load();
@@ -1337,8 +1337,8 @@ test('floor: dangerous shell demands an explicit yes even in auto mode, and is n
 
 test('inference: read-only bash, in-cwd writes and read-only MCP calls settle an ask', () => {
   const p = pol('guarded');
-  assert.equal(inferredAllow('bash', { command: 'xerj search "approval"' }, p.cwd, requestFor('bash', { command: 'xerj search "approval"' })), true);
-  assert.equal(inferredAllow('bash', { command: 'rm file' }, p.cwd, requestFor('bash', { command: 'rm file' })), false);
+  assert.equal(inferredAllow('bash', { command: 'xerj search "approval"' }, requestFor('bash', { command: 'xerj search "approval"' })), true);
+  assert.equal(inferredAllow('bash', { command: 'rm file' }, requestFor('bash', { command: 'rm file' })), false);
   assert.equal(effect(p, 'mcp_call', { server: 'grassgis', tool: 'grass_modules' }), 'allow');
   assert.equal(effect(p, 'mcp_call', { server: 'grassgis', tool: 'grass_run_module' }), 'ask');
   assert.equal(effect(p, 'mcp_call', { server: 'unknown', tool: 'anything' }), 'ask');
@@ -1843,4 +1843,46 @@ test('config: notifications only when asked for', () => {
       { env: { ...process.env, XDG_CONFIG_HOME: dir }, encoding: 'utf8' }).trim();
   };
   assert.deepEqual([{}, { notify: false }, { notify: true }].map(notify), ['false', 'false', 'true']);
+});
+
+test('paths: ~ is the home folder for every part that looks at a path', async () => {
+  const { resolveFrom } = await import('../src/paths.js');
+  const { hooksFor, readHooks } = await import('../src/hooks.js');
+  const cwd = mkdtempSync(join(tmpdir(), 'lacli-home-'));
+  const home = process.env.HOME;
+  process.env.HOME = mkdtempSync(join(tmpdir(), 'lacli-home-'));
+  try {
+    const file = join(process.env.HOME, 'x.txt');
+    for (const path of ['~/x.txt', '$HOME/x.txt']) assert.equal(resolveFrom(cwd, path), file);
+    assert.deepEqual(['a~/b', '~me/b', './~/b'].map((p) => resolveFrom(cwd, p)), ['a~/b', '~me/b', '~/b'].map((p) => join(cwd, p)));
+    const request = requestFor('write', { path: '~/x.txt' }, cwd);
+    assert.deepEqual([request.inside, request.target], [false, file]);
+    assert.match(await runTool('write', JSON.stringify({ path: '~/x.txt', content: 'a' }), { cwd }), /escapes the working directory/);
+    await runTool('write', JSON.stringify({ path: '~/x.txt', content: 'a' }), { cwd, approved: true });
+    assert.equal(readFileSync(file, 'utf8'), 'a');
+    assert.ok(!existsSync(join(cwd, '~')), 'no folder named ~');
+    const { before } = readHooks({ before: { run: 'x', match: file } }).hooks;
+    assert.equal(hooksFor(before, 'write', { path: '~/x.txt' }, cwd).length, 1);
+    process.env.HOME = '/home/nobody-here'; // /tmp is free to write, a home is not
+    assert.equal(pol('auto', { cwd, configWriteFolders: [cwd] }).decide('write', { path: '~/x.txt' }).effect, 'ask');
+  } finally { process.env.HOME = home; }
+});
+
+test('theme: follows the desktop, unless the environment says otherwise', () => {
+  const bin = mkdtempSync(join(tmpdir(), 'lacli-gs-'));
+  writeFileSync(join(bin, 'gsettings'), `#!/bin/sh
+[ "$1 $2 $3" = "get org.gnome.desktop.interface color-scheme" ] && { echo "'$SCHEME'"; exit; }
+[ "$1 $2 $3" = "get org.gnome.desktop.interface gtk-theme" ] && { echo "'$GTK'"; exit; }
+exit 1
+`, { mode: 0o755 });
+  const url = new URL('../src/theme.js', import.meta.url).href;
+  const detect = (SCHEME, GTK, LACLI_THEME = '') => execFileSync(process.execPath, ['--input-type=module', '-e', `const { detectTheme } = await import('${url}'); console.log(detectTheme())`],
+    { env: { PATH: `${bin}:/usr/bin:/bin`, SCHEME, GTK, LACLI_THEME }, encoding: 'utf8' }).trim();
+  assert.deepEqual([detect('prefer-light', 'x'), detect('prefer-dark', 'x'), detect('default', 'Adwaita'), detect('default', 'Adwaita-dark')], ['light', 'dark', 'light', 'dark']);
+  assert.equal(detect('prefer-light', 'x', 'dark'), 'dark');
+});
+
+test('tools: a call without what it needs says so', async () => {
+  assert.equal(await runTool('write', '{"content":"a"}', { cwd: tmpdir() }), 'Error: write needs path');
+  assert.equal(await runTool('edit', '{"path":"x"}', { cwd: tmpdir() }), 'Error: edit needs old_string and new_string');
 });

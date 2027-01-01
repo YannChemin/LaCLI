@@ -17,6 +17,12 @@ export class LLMError extends Error {
   }
 }
 
+/** Is the same request worth sending again? */
+export const isTransient = (err) => Boolean(err.retryable) || [408, 429, 500, 502, 503, 504, 529].includes(err.status);
+
+/** An answer without the reasoning that some models write into it. */
+export const withoutThinking = (text) => text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+
 async function* sseLines(res, onData) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -220,7 +226,7 @@ export function claudeLimits(id) {
  *  is what the model saw then: newer models refuse thinking whose history was
  *  edited, and LaCLI edits it when it makes room. `key` in the result is the
  *  fingerprint to keep with the next reply. */
-export function claudeRequest(cfg, { messages, tools, native = true }) {
+function claudeRequest(cfg, { messages, tools, native = true }) {
   const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
   const defs = (tools || []).map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }));
   const hash = createHash('sha256');
@@ -386,14 +392,4 @@ export async function* chatStream(cfg, { messages, tools, signal }) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
-}
-
-/** Normalize Anthropic-style single tool_call events into an array. */
-export function collectToolCalls(events) {
-  const calls = [];
-  for (const e of events) {
-    if (e.type === 'tool_calls') calls.push(...e.tool_calls);
-    if (e.type === 'tool_call') calls.push(e.tool_call);
-  }
-  return calls;
 }

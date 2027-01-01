@@ -13,11 +13,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { chatStream } from './llm.js';
+import { compactCeiling, contextWindowFor, DEFAULT_CONTEXT, estimateTokens, formatTokens, pruneToolOutput, shouldCompact } from './context.js';
+import { chatStream, withoutThinking } from './llm.js';
 import { paint } from './theme.js';
-import {
-  estimateTokens, contextWindowFor, shouldCompact, formatTokens, compactCeiling, pruneToolOutput, DEFAULT_CONTEXT,
-} from './context.js';
 
 /** Windows that servers stated, kept so each session need not learn them by
  *  failing once. Forgotten after a while: an alias may move to another model. */
@@ -304,7 +302,7 @@ export const Compaction = (Base) => class extends Base {
         this.countUsage(ev.usage);
       }
     }
-    return answer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    return withoutThinking(answer);
   }
 
   /** Where a kept tail may begin: never between an assistant's tool call and
