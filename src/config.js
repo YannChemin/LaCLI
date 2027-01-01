@@ -204,14 +204,17 @@ export class Config {
     this.unattended = this.file.unattended !== false;
     // Before a run ends, the model reviews the evidence in a separate request.
     this.review = this.file.review !== false;
-    // Shell command that must succeed before a run counts as done.
     // How much the model thinks, and how long one reply may be. Both are left to
     // the provider unless set here.
     this.effort = EFFORTS.includes(this.file.effort) ? this.file.effort : null;
     this.maxOutputTokens = Math.floor(positive(this.file.maxOutputTokens, 0)) || null;
     this.limits = {};
+    // Shell command that must succeed before a run counts as done.
     this.check = typeof this.file.check === 'string' ? this.file.check.trim() : '';
     this.maxRounds = Math.ceil(positive(this.file.maxRounds, 50));
+    // Look at each file the model has changed (src/check.js): true, false, or
+    // commands by extension.
+    this.editChecks = this.file.editChecks ?? true;
     // Bell and desktop notification when LaCLI needs the user or is done.
     this.notify = this.file.notify !== false;
     // AGENTS.md / CLAUDE.md of the project go into the system prompt.

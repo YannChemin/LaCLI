@@ -2,6 +2,7 @@ import { readFileSync, realpathSync, writeFileSync, existsSync, statSync, readdi
 import { basename, join, resolve, relative, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 
+import { withCheck } from './check.js';
 import { JobManager, formatDuration, readLog } from './jobs.js';
 
 const MAX_OUTPUT = 20_000;      // chars kept from any tool output
@@ -48,6 +49,60 @@ function withinCwd(p, cwd) {
   return pathIsInsideDir('.', p, cwd);
 }
 
+const checkOptions = (ctx) => ({ checks: ctx.editChecks, signal: ctx.signal, cwd: ctx.cwd });
+
+/** The text of a file, or null when it is not UTF-8: writing it back would
+ *  destroy every character that could not be read. */
+function readExact(file) {
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(file)); } catch (err) {
+    if (err instanceof TypeError) return null;
+    throw err;
+  }
+}
+
+/** Replace the one place where `before` occurs. Nothing in `after` has a special
+ *  meaning. Line endings follow the file: the model writes \n, and a Windows
+ *  file keeps its \r\n. Returns { text } or { error }. */
+export function replaceOnce(content, before, after) {
+  if (!before) return { error: 'old_string is empty; use write to create a file or replace all of it' };
+  if (before === after) return { error: 'old_string and new_string are the same' };
+  const places = (text, part) => {
+    const at = [];
+    for (let i = text.indexOf(part); i >= 0; i = text.indexOf(part, i + part.length)) at.push([i, i + part.length]);
+    return at;
+  };
+  let found = places(content, before);
+  let insert = after;
+  const windows = (content.match(/\r\n/g) || []).length;
+  // A \r in the request is meant literally, if it is found like that.
+  if (windows && !(found.length && /\r/.test(before + after))) {
+    const unix = (s) => s.replace(/\r\n/g, '\n');
+    if (!found.length) {
+      // Search with \n everywhere, then go back to the positions in the file.
+      const starts = [];
+      let text = '';
+      for (let i = 0; i < content.length; i++) {
+        if (content[i] === '\r' && content[i + 1] === '\n') continue;
+        starts.push(text.length && content[i] === '\n' && content[i - 1] === '\r' ? i - 1 : i);
+        text += content[i];
+      }
+      starts.push(content.length);
+      found = places(text, unix(before)).map(([a, b]) => [starts[a], starts[b]]);
+    }
+    if (found.length === 1) {
+      const region = content.slice(...found[0]);
+      const sample = region.includes('\n') ? region : content;
+      const crlf = (sample.match(/\r\n/g) || []).length * 2 > (sample.match(/\n/g) || []).length;
+      insert = crlf ? unix(after).replace(/\n/g, '\r\n') : unix(after);
+    }
+  }
+  if (!found.length) return { error: 'old_string not found' };
+  if (found.length > 1) return { error: `old_string occurs ${found.length} times; make it unique` };
+  const [[from, to]] = found;
+  const text = content.slice(0, from) + insert + content.slice(to);
+  return text === content ? { error: 'this edit changes nothing' } : { text };
+}
+
 // --- tool implementations ----------------------------------------------------
 
 const tools = {
@@ -70,7 +125,7 @@ const tools = {
       if (st.isDirectory()) return `Error: ${args.path} is a directory`;
       if (st.size > MAX_READ_BYTES) return `Error: file too large (${st.size} bytes)`;
       const content = readFileSync(p, 'utf8');
-      const lines = content.split('\n');
+      const lines = content.split(/\r?\n/);
       const from = Math.max(0, Math.floor(Number(args.offset) || 1) - 1);
       const to = Number(args.limit) > 0 ? Math.min(lines.length, from + Math.floor(Number(args.limit))) : lines.length;
       if (from >= lines.length) return `Error: ${args.path} has only ${lines.length} lines`;
@@ -100,8 +155,8 @@ const tools = {
       if (!writable(args.path, ctx)) return OUTSIDE;
       const p = resolve(ctx.cwd, args.path);
       mkdirSync(dirname(p), { recursive: true });
-      writeFileSync(p, args.content, 'utf8');
-      return `Wrote ${args.content.length} chars to ${args.path}`;
+      const note = await withCheck(p, checkOptions(ctx), () => writeFileSync(p, args.content, 'utf8'));
+      return `Wrote ${args.content.length} chars to ${args.path}${note}`;
     },
   },
 
@@ -121,12 +176,12 @@ const tools = {
       if (!writable(args.path, ctx)) return OUTSIDE;
       const p = resolve(ctx.cwd, args.path);
       if (!existsSync(p)) return `Error: no such file: ${args.path}`;
-      const content = readFileSync(p, 'utf8');
-      const count = content.split(args.old_string).length - 1;
-      if (count === 0) return `Error: old_string not found in ${args.path}`;
-      if (count > 1) return `Error: old_string occurs ${count} times; make it unique`;
-      writeFileSync(p, content.replace(args.old_string, args.new_string), 'utf8');
-      return `Edited ${args.path}`;
+      const content = readExact(p);
+      if (content === null) return `Error: ${args.path} is not UTF-8 text, so editing it here would damage it`;
+      const { text, error } = replaceOnce(content, String(args.old_string ?? ''), String(args.new_string ?? ''));
+      if (error) return `Error: ${error} (${args.path})`;
+      const note = await withCheck(p, checkOptions(ctx), () => writeFileSync(p, text, 'utf8'));
+      return `Edited ${args.path}${note}`;
     },
   },
 

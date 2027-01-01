@@ -1,3 +1,14 @@
+lacli (0.3.4) unstable; urgency=medium
+
+  * edit: $$, $&, $` and $' in the new text are written as they are. They were
+    replaced before, which could damage shell scripts and LaTeX without notice.
+  * edit: works across lines in files with Windows line endings and keeps
+    them. Files that are not UTF-8 are refused instead of damaged.
+  * A file changed by write or edit is parsed at once, and the model is told
+    about an error it made ("editChecks").
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 11:26:43 +0100
+
 lacli (0.3.3) unstable; urgency=medium
 
   * Answers are shown as the model wrote them: no colour codes in the text of

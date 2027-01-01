@@ -560,7 +560,7 @@ export const Agent = (Base) => class extends Base {
       if (name === 'write' || name === 'edit') this.undo?.keep(this.cwd, args?.path, this.goal);
       const output = await runTool(name, tc.function.arguments, {
         cwd: this.cwd, jobs: this.jobs, signal: this.abort?.signal, goal: this.goal, epoch: this.jobEpoch,
-        writeFolders: this.policy.folders(), approved: true,
+        writeFolders: this.policy.folders(), approved: true, editChecks: this.cfg.editChecks,
       });
       if (name === 'write' || name === 'edit') this.undo?.written(this.cwd, args?.path);
       this.updateStatus();

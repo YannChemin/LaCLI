@@ -95,7 +95,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.3_all.deb
+sudo dpkg -i dist/lacli_0.3.4_all.deb
 lacli
 ```
 
@@ -595,6 +595,7 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `effort` | the model's default | `low`, `medium`, `high`, `xhigh` or `max`; saved by `/effort` |
 | `maxOutputTokens` | see above | longest reply, in tokens |
 | `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a run) |
+| `editChecks` | `true` | look for errors in each file the agent changes, see [below](#checks-after-an-edit) |
 | `check` | — | command that must succeed before a run counts as done |
 | `review` | `true` | review the evidence before a run ends |
 | `unattended` | `true` | runs do not stop for approvals |
@@ -651,6 +652,22 @@ Notes:
   and the model id it exposes.
 - Verify reachability first: `curl http://10.42.0.89:11434/v1/models`.
 
+### Checks after an edit
+
+When the agent changes a file with `write` or `edit`, LaCLI parses it and gives an error
+back with the result, so the model can repair it at once. An error that was there before
+is named as such. Built in: shell scripts (sh, bash), Python, JavaScript, JSON, TOML, and
+PHP and Ruby if they are installed. These checks only read the file and never run it.
+Files changed by shell commands are not checked.
+
+`"editChecks": false` turns them off. Commands of your own go by extension; they are run
+without a question, in the working folder, with the file in `$FILE`. An exit code other
+than 0 means an error, and the output goes to the model:
+
+```json
+{ "editChecks": { ".py": "ruff check \"$FILE\"", ".tex": "chktex -q \"$FILE\"", ".json": false } }
+```
+
 ## Layout
 
 ```
@@ -678,6 +695,7 @@ src/compaction.js keeping the conversation inside the window
 src/approvals.js  approval prompt, questions, plans, modes
 src/panels.js     the other commands
 src/undo.js       /undo
+src/check.js      look at a file after each change
 src/instructions.js  AGENTS.md / CLAUDE.md
 src/headless.js   lacli -p
 src/cli.js        command line
