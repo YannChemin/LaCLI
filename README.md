@@ -564,6 +564,13 @@ do not work here: Claude needs an API key, which is billed by use.
 long a reply may be. If a server does not take one of these fields, LaCLI says so once
 and goes on without it.
 
+Some servers cache without saying so. From the repository, this measures it with made-up
+text, using the provider, model and key of your config (15 requests, 10 of them long):
+
+```bash
+node scripts/cache-test.mjs            # --rounds 5 --tokens 20000 --provider P --model M
+```
+
 A gateway that passes Claude's cache marks on, other than OpenRouter, gets them with
 `"cacheControl": true` in its provider entry.
 
@@ -674,7 +681,8 @@ src/undo.js       /undo
 src/instructions.js  AGENTS.md / CLAUDE.md
 src/headless.js   lacli -p
 src/cli.js        command line
-scripts/          build-deb.sh (Debian package builder)
+scripts/          build-deb.sh (Debian package builder),
+                  cache-test.mjs (does a server cache prompts?)
 debian/           Debian source package layout
 test/             unit tests + pty smoke tests
 ```
