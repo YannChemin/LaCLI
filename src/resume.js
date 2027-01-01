@@ -132,6 +132,7 @@ function lacliSessions(cwd, dir) {
     const path = join(dir, f);
     const data = safeJson(safeRead(path));
     if (!data || !data.cwd || !Array.isArray(data.messages)) continue;
+    if (!data.messages.length && !data.transcript?.length) continue; // never used
     const rel = scorePath(cwd, data.cwd);
     if (rel < 0) continue;
     out.push({

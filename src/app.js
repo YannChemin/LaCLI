@@ -4,7 +4,7 @@
 // ---------------------------------------------------------------------------
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -572,6 +572,8 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
   }
 
   saveSession() {
+    // Opened and closed without a word: nothing to come back to.
+    if (!this.messages.length && !this.transcriptLog.length && !existsSync(this.sessionFile())) return;
     try {
       mkdirSync(SESSIONS_DIR, { recursive: true });
       writeFileSync(this.sessionFile(), JSON.stringify({

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1808,4 +1808,27 @@ test('renderMarkdown: a style around code comes back after it', () => {
   const [line] = renderMarkdown('# A `b` c', p);
   const style = line.slice(0, line.indexOf('A'));
   assert.ok(style && line.includes(`${style} c`), JSON.stringify(line));
+});
+
+test('sessions: saved when a turn begins, and not at all when nothing was said', async (t) => {
+  const { makeApp, tmp } = await import('./fake.js');
+  const app = await makeApp(t, [{ text: 'hello' }]);
+  const dir = tmp();
+  delete app.saveSession;
+  app.sessionId = 's1';
+  app.sessionFile = () => join(dir, 's1.json');
+  const read = () => JSON.parse(readFileSync(app.sessionFile(), 'utf8'));
+  app.saveSession();
+  assert.ok(!existsSync(app.sessionFile()));
+  let first;
+  const turn = app.turn;
+  app.turn = function seen(...a) { first ??= read(); return turn.apply(this, a); };
+  await app.onSubmit('hi');
+  assert.deepEqual(first.transcript.map((m) => m.role), ['user']);
+  assert.deepEqual(read().transcript.map((m) => m.role), ['user', 'assistant']);
+
+  const { discoverSessions } = await import('../src/resume.js');
+  const home = tmp();
+  for (const [id, messages] of [['empty', []], ['used', [{ role: 'user', content: 'x' }]]]) writeFileSync(join(home, `${id}.json`), JSON.stringify({ id, cwd: home, messages, transcript: [] }));
+  assert.deepEqual((await discoverSessions(home, home, home)).map((s) => s.id), ['used']);
 });

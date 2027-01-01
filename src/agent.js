@@ -274,6 +274,9 @@ export const Agent = (Base) => class extends Base {
     this.policy.resetTurn(); // a fresh message starts with nothing skipped
     this.renderer.setBusy(true, 'thinking');
 
+    // A turn can take long. Until it ends, MetaMonitor sees here what is being
+    // worked on, and the request outlives a crash.
+    this.saveSession();
     this.nudges = 0;
     this.retries = 0;
     this.compactFailures = 0;

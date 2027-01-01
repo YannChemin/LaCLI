@@ -103,7 +103,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.9_all.deb
+sudo dpkg -i dist/lacli_0.3.10_all.deb
 lacli
 ```
 

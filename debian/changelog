@@ -1,3 +1,12 @@
+lacli (0.3.10) unstable; urgency=medium
+
+  * A session in which nothing was said is no longer saved, and those saved
+    before are left out of /sessions and /resume.
+  * The session is also saved when a turn begins, so that MetaMonitor shows
+    it as working and a crash does not lose the request.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 12:20:21 +0100
+
 lacli (0.3.9) unstable; urgency=medium
 
   * Hooks: commands of the user that run before a tool call (and can refuse
