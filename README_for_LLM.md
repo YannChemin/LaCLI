@@ -36,6 +36,9 @@ src/panels.js           help, model, provider, theme, copy, undo and the like
 src/cli.js            parseArgs, startApp
 src/headless.js       lacli -p: PlainRenderer and exit status
 src/risk.js           shell reader and riskOf(): what `auto` must ask about
+src/explore.js        the `explore` tool: a helper with its own messages, loop and retries.
+                      refusal() is its gate: a fixed tool list and inferredAllow() first, which
+                      no rule can open, then plan mode with the user's rules. Keep both
 src/undo.js           /undo and /redo. Per file the state before and after the agent's changes,
                       as git blob id and mode. What no longer looks as the agent left it is
                       never written or removed
@@ -83,6 +86,7 @@ test/goal.test.js     risk, goals, questions, plans, context, undo, headless
 test/providers.test.js  caching, thinking, limits and refused fields per provider
 test/edit.test.js     replaceOnce (line endings, literal text) and the checks
 test/undo.test.js     snapshots, /undo and /redo on real folders
+test/explore.test.js  the helper: what it may do, endings, side by side, Esc
 test/fake.js          the scripted model server and an App without a screen
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen

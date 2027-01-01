@@ -301,9 +301,7 @@ export const Compaction = (Base) => class extends Base {
     })) {
       if (ev.type === 'text') answer += ev.text;
       if (ev.type === 'usage') {
-        this.usage.prompt += ev.usage.prompt_tokens || 0;
-        this.usage.completion += ev.usage.completion_tokens || 0;
-        this.usage.cached = (this.usage.cached || 0) + (ev.usage.cached_tokens || 0);
+        this.countUsage(ev.usage);
       }
     }
     return answer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();

@@ -1,3 +1,12 @@
+lacli (0.3.6) unstable; urgency=medium
+
+  * New tool "explore": read-only helpers that search and read in a
+    conversation of their own and return only a report. Several run side by
+    side. They cannot change anything, whatever the mode or the rules.
+  * "exploreModel" gives them another model, "explore": false removes them.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 11:37:10 +0100
+
 lacli (0.3.5) unstable; urgency=medium
 
   * /undo also puts back what shell commands and MCP tools changed in the

@@ -215,6 +215,10 @@ export class Config {
     // Look at each file the model has changed (src/check.js): true, false, or
     // commands by extension.
     this.editChecks = this.file.editChecks ?? true;
+    // Helpers that search and read in a conversation of their own (src/explore.js),
+    // with the model in use or another one of the same provider.
+    this.explore = this.file.explore !== false;
+    this.exploreModel = typeof this.file.exploreModel === 'string' ? this.file.exploreModel.trim() : '';
     // /undo covers shell commands too (src/snapshot.js).
     this.snapshots = this.file.snapshots !== false;
     // Bell and desktop notification when LaCLI needs the user or is done.

@@ -129,7 +129,8 @@ export function expandPermissions(input) {
 const ALL_ASK = [{ action: '*', resource: '*', effect: 'ask' }];
 // The job tools only reach jobs LaCLI started, whose command was already approved.
 const JOB_TOOLS = ['job_output', 'job_wait', 'job_kill'];
-const READS = ['read', 'glob', 'grep', 'mcp_servers', 'mcp_tools', ...JOB_TOOLS];
+// `explore` only reads, by its own gates (src/explore.js).
+const READS = ['read', 'glob', 'grep', 'explore', 'mcp_servers', 'mcp_tools', ...JOB_TOOLS];
 /** Actions that change something on disk and whose resources are absolute
  *  paths — the only ones a write folder can speak to. */
 const WRITE_ACTIONS = new Set(['write', 'edit', 'bash']);

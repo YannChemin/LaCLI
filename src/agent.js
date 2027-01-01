@@ -9,6 +9,7 @@ import { formatDuration, lastLines } from './jobs.js';
 import { paint } from './theme.js';
 import { TODO_FORMAT, TASK_STATUS_DEF, mentionsTodo } from './todo.js';
 import { TOOL_DEFS, runTool } from './tools.js';
+import { EXPLORE_DEF, explore, sideBySide } from './explore.js';
 import { estimateTokens, contextLimitFromError, isContextOverflow, formatTokens } from './context.js';
 import { MAX_IDLE_REPLIES } from './runs.js';
 
@@ -23,7 +24,7 @@ Working:
 - If a call is declined or refused, do not look for a way around it.
 
 Tools:
-- Independent reads and searches go into one reply together.
+- Independent reads and searches go into one reply together. A question that takes many of them goes to explore, if you have it.
 - Run anything slow with bash background:true. When such a job ends you get an automatic message with its result: pick the task up again from there. Until then do other useful work, or end your turn saying what you are waiting for.
 
 Answers: short, in markdown for a terminal (short lines, code fences). When a task is done, say what changed and how it was checked.`;
@@ -121,7 +122,7 @@ export const Agent = (Base) => class extends Base {
     ].filter(Boolean).join('\n\n');
     // A denied tool is not offered at all, so the model cannot try to use it
     // (opencode isActionDenied drives tool discovery the same way).
-    const tools = this.policy.visibleTools(TOOL_DEFS);
+    const tools = this.policy.visibleTools(this.cfg.explore === false ? TOOL_DEFS : [...TOOL_DEFS, EXPLORE_DEF]);
     if (this.run) tools.push(TASK_STATUS_DEF);
     else if (this.policy.interactive) {
       tools.push(ASK_USER_DEF);
@@ -385,9 +386,7 @@ export const Agent = (Base) => class extends Base {
         } else if (ev.type === 'refused') {
           this.renderer.appendText(paint('dim', `  (this server does not take ${REFUSED[ev.name]}: going on without)`, this.palette));
         } else if (ev.type === 'usage') {
-          this.usage.prompt += ev.usage.prompt_tokens || 0;
-          this.usage.completion += ev.usage.completion_tokens || 0;
-          this.usage.cached = (this.usage.cached || 0) + (ev.usage.cached_tokens || 0);
+          this.countUsage(ev.usage);
           if (ev.usage.prompt_tokens) {
             // The true size of a true prompt. Everything appended after this
             // request is the only part the estimate has to carry.
@@ -485,9 +484,10 @@ export const Agent = (Base) => class extends Base {
       if (working) this.run.worked = true;
     }
     let signal = null;
+    const helpers = new Map(); // explore calls under way, by call
 
     // Execute tools.
-    for (const tc of toolCalls) {
+    for (const [at, tc] of toolCalls.entries()) {
       const name = tc.function.name;
       let args;
       try { args = JSON.parse(tc.function.arguments || '{}'); } catch { args = {}; }
@@ -559,6 +559,22 @@ export const Agent = (Base) => class extends Base {
         }
       }
 
+      if (name === 'explore') {
+        if (!helpers.has(tc)) this.startHelpers(toolCalls.slice(at), helpers);
+        const res = await helpers.get(tc).catch((err) => this.orAbort(err));
+        if (!res || this.abort?.signal.aborted) {
+          this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
+          return 'interrupted';
+        }
+        const head = `${summary.slice(0, 200)} (${res.calls.length} calls in ${res.steps} steps)`;
+        this.renderer.appendTool(paint(res.failed ? 'warn' : 'dim', `  ⚙ ${head}`, this.palette),
+          [...res.calls.slice(0, 40).map((c) => paint('dim', `  │ · ${c}`, this.palette)), ...toolOutputLines(res.report, this.palette)]);
+        this.transcriptLog.push({ role: 'tool', text: `${head}\n${res.report.slice(0, 600)}` });
+        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: res.report });
+        this.updateStatus();
+        continue;
+      }
+
       const waived = this.policy.lastWaived;
       if (name === 'write' || name === 'edit') this.undo?.keep(this.cwd, args?.path, this.goal);
       const before = COMMANDS.has(name) ? await this.snapshot() : null;
@@ -591,6 +607,42 @@ export const Agent = (Base) => class extends Base {
     if (signal === 'review') return this.review();
     if (!signal && this.run?.idle >= MAX_IDLE_REPLIES) return this.keepGoing();
     return signal || 'continue';
+  }
+
+  countUsage(u) {
+    this.usage.prompt += u.prompt_tokens || 0;
+    this.usage.completion += u.completion_tokens || 0;
+    this.usage.cached = (this.usage.cached || 0) + (u.cached_tokens || 0);
+  }
+
+  /** Start the explore call that is due and those right after it, side by side.
+   *  Only those that need no answer of the user; one that does starts alone. */
+  startHelpers(calls, helpers) {
+    const due = [];
+    for (const tc of calls) {
+      if (tc.function.name !== 'explore') break;
+      if (due.length && this.policy.decide('explore', {}).effect !== 'allow') break;
+      due.push(tc);
+    }
+    const doing = new Map();
+    const show = (tc, text) => {
+      if (text) doing.set(tc, text); else doing.delete(tc);
+      const many = doing.size > 1 ? `${doing.size} helpers, ` : '';
+      this.renderer.setBusy(true, doing.size ? `exploring · ${many}${[...doing.values()].at(-1).slice(0, 70)}` : 'thinking');
+    };
+    const runs = sideBySide(due.map((tc) => async () => {
+      let task = '';
+      try { task = String(JSON.parse(tc.function.arguments || '{}')?.task || '').trim(); } catch { /* as if it had none */ }
+      if (!task) return { report: 'Error: explore needs a task', calls: [], steps: 0, failed: 'no task' };
+      show(tc, 'starting');
+      try {
+        return await explore(this.cfg, task, {
+          cwd: this.cwd, rules: this.cfg.permissionRules || [], window: this.ctx.window, signal: this.abort?.signal,
+          onCall: (text) => show(tc, text), onUsage: (u) => this.countUsage(u),
+        });
+      } finally { show(tc, ''); }
+    }));
+    due.forEach((tc, i) => { runs[i].catch(() => {}); helpers.set(tc, runs[i]); });
   }
 
   /** The project before or after a command, for /undo. */
@@ -660,6 +712,7 @@ export const Agent = (Base) => class extends Base {
       case 'job_output': return `job output ${args.job ?? ''}`.trim();
       case 'job_wait': return `job wait ${args.job}`;
       case 'job_kill': return `job kill ${args.job}`;
+      case 'explore': return `explore: ${String(args.task || '').split('\n')[0]}`;
       case 'mcp_servers': return 'mcp servers';
       case 'mcp_tools': return `mcp tools ${args.server || ''}`.trim();
       case 'mcp_call': return `mcp ${args.server || ''}.${args.tool || ''}`;

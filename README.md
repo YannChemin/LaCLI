@@ -68,6 +68,9 @@ That's the whole interface.
   full, LaCLI removes old tool output and, if that is not enough, replaces the
   older conversation by a handover. See
   [Context window](#context-window--auto-compact).
+- **Helpers** — for a question that takes many searches, the agent sends a
+  read-only helper and gets only its report, which keeps the conversation
+  short. See [Helpers](#helpers).
 - **Undo** — `/undo` puts back the files changed since your last message, also
   those that shell commands changed, and `/redo` brings the changes back. See
   [Undo](#undo).
@@ -97,7 +100,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.5_all.deb
+sudo dpkg -i dist/lacli_0.3.6_all.deb
 lacli
 ```
 
@@ -598,6 +601,8 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `effort` | the model's default | `low`, `medium`, `high`, `xhigh` or `max`; saved by `/effort` |
 | `maxOutputTokens` | see above | longest reply, in tokens |
 | `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a run) |
+| `explore` | `true` | read-only helpers, see [Helpers](#helpers) |
+| `exploreModel` | the model in use | another model of the same provider for the helpers |
 | `snapshots` | `true` | let `/undo` cover shell commands too, see [Undo](#undo) |
 | `editChecks` | `true` | look for errors in each file the agent changes, see [below](#checks-after-an-edit) |
 | `check` | — | command that must succeed before a run counts as done |
@@ -655,6 +660,23 @@ Notes:
 - For vLLM/TGI instead of Ollama, use the server's port (commonly `8000`)
   and the model id it exposes.
 - Verify reachability first: `curl http://10.42.0.89:11434/v1/models`.
+
+### Helpers
+
+The agent has a tool named `explore`. It starts a helper with an empty conversation of its
+own, which searches and reads until it can answer one question, and hands back a report.
+What the helper read is then forgotten. The agent decides when to use it; you can also ask
+for it ("use explore to find out where …"). Up to three helpers run side by side.
+
+- A helper can only look: `read`, `grep`, `glob`, shell commands that are known to read only,
+  and the read-only MCP tools. No mode and no rule gives it more, and it never asks.
+  Files that your [rules](#rules) deny, or want to be asked about, are closed to it.
+- It costs extra requests, which count in the token number of the status line. It stops
+  after 30 steps and reports what it has.
+- `/details` shows what it looked at. `Esc` stops it.
+
+`"exploreModel"` names a smaller or cheaper model for helpers, and `"explore": false`
+removes the tool.
 
 ### Undo
 
@@ -722,6 +744,7 @@ src/runs.js       unattended runs: /goal, /todo, check and review
 src/compaction.js keeping the conversation inside the window
 src/approvals.js  approval prompt, questions, plans, modes
 src/panels.js     the other commands
+src/explore.js    read-only helpers
 src/undo.js       /undo and /redo
 src/snapshot.js   what shell commands changed, for /undo
 src/check.js      look at a file after each change
