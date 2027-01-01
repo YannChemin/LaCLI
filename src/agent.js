@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { chatStream, LLMError, TRUNCATED } from './llm.js';
 import { formatDuration, lastLines } from './jobs.js';
 import { paint } from './theme.js';
-import { TODO_FORMAT, TASK_STATUS_DEF, mentionsTodo, readTodo } from './todo.js';
+import { TODO_FORMAT, TASK_STATUS_DEF, mentionsTodo } from './todo.js';
 import { TOOL_DEFS, runTool } from './tools.js';
 import { estimateTokens, contextLimitFromError, isContextOverflow, formatTokens } from './context.js';
 import { MAX_IDLE_REPLIES } from './runs.js';
@@ -52,6 +52,12 @@ const PRESENT_PLAN_DEF = {
     },
     required: ['plan'],
   },
+};
+
+/** Optional parts of a request, in words (OPTIONAL in src/llm.js). */
+const REFUSED = {
+  history: 'earlier reasoning back', effort: 'an effort setting', thinking: 'a thinking setting',
+  cache: 'cache marks', usage: 'usage reports', limit: 'this output limit',
 };
 
 // Consecutive replies LaCLI will ask the model to finish or repeat by itself.
@@ -101,11 +107,14 @@ export const Agent = (Base) => class extends Base {
 
   /** The system message and the tools of a request. */
   requestFrame() {
+    // Once in, it stays in: every change up here makes the server read the whole
+    // conversation anew instead of taking it from its cache.
+    this.todoSeen ||= this.run?.kind === 'todo' || mentionsTodo(this.goal);
     const note = [
       this.projectNotes,
       this.modeNote(),
       this.runNote(),
-      (this.run?.kind === 'todo' || mentionsTodo(this.goal)) && TODO_FORMAT,
+      this.todoSeen && TODO_FORMAT,
     ].filter(Boolean).join('\n\n');
     // A denied tool is not offered at all, so the model cannot try to use it
     // (opencode isActionDenied drives tool discovery the same way).
@@ -348,6 +357,8 @@ export const Agent = (Base) => class extends Base {
     let toolCalls = [];
     let streamed = false;
     let stop = null;
+    let why = '';
+    let native = null;
 
     try {
       for await (const ev of chatStream(this.cfg, {
@@ -365,9 +376,15 @@ export const Agent = (Base) => class extends Base {
           toolCalls.push(ev.tool_call);
         } else if (ev.type === 'stop') {
           stop = ev.reason;
+          why = ev.detail || '';
+        } else if (ev.type === 'native') {
+          native = ev.native;
+        } else if (ev.type === 'refused') {
+          this.renderer.appendText(paint('dim', `  (this server does not take ${REFUSED[ev.name]}: going on without)`, this.palette));
         } else if (ev.type === 'usage') {
           this.usage.prompt += ev.usage.prompt_tokens || 0;
           this.usage.completion += ev.usage.completion_tokens || 0;
+          this.usage.cached = (this.usage.cached || 0) + (ev.usage.cached_tokens || 0);
           if (ev.usage.prompt_tokens) {
             // The true size of a true prompt. Everything appended after this
             // request is the only part the estimate has to carry.
@@ -410,6 +427,15 @@ export const Agent = (Base) => class extends Base {
 
     this.retries = 0;
 
+    // The provider declined to answer. Asking again gets the same answer, and a
+    // tool call in such a reply may be half of one.
+    if (stop === 'refusal' || stop === 'content_filter') {
+      if (textBuf.trim()) this.messages.push({ role: 'assistant', content: textBuf });
+      this.renderer.appendText(paint('warn', `  ■ the provider declined this request${why ? `: ${why}` : ''} — rephrase it, or switch with /model`, this.palette));
+      if (this.run) this.pauseRun('the provider declined the request');
+      return 'done';
+    }
+
     // A reply cut off by the output limit, or an empty one, is not the end of
     // the task: ask for the rest instead of stopping without a word.
     const truncated = TRUNCATED.has(stop);
@@ -439,6 +465,7 @@ export const Agent = (Base) => class extends Base {
 
     const assistantMsg = { role: 'assistant', content: textBuf || null };
     if (toolCalls.length) assistantMsg.tool_calls = toolCalls;
+    if (native) assistantMsg.native = native; // for the model that wrote it, see src/llm.js
     this.messages.push(assistantMsg);
     if (textBuf) this.transcriptLog.push({ role: 'assistant', text: textBuf });
 

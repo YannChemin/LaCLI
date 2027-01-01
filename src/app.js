@@ -68,6 +68,7 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     this.bashComplete = bashCompleter();
     this.messages = [];
     this.sessionId = randomUUID();
+    this.cfg.cacheKey = this.sessionId;
     this.abort = null;
     this.running = false;
     this.awaitingApproval = false; // modal approval owns the keyboard
@@ -494,6 +495,7 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     this.transcriptLog = [];
     this.resetContextCounters(); // an empty transcript is not a 128k prompt
     this.undo = new Undo();
+    this.todoSeen = false;
     this.loadNotes();
     this.renderer.clearTranscript();
   }

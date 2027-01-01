@@ -25,6 +25,11 @@ export function buildCommands(app) {
       run: (args) => app.cmdModel(args),
     },
     {
+      name: 'effort',
+      description: 'how much the model thinks  [/effort low|medium|high|xhigh|max|default]',
+      run: (args) => app.cmdEffort(args),
+    },
+    {
       name: 'provider',
       description: 'switch provider  [/provider <name>]',
       run: (args) => app.cmdProvider(args),

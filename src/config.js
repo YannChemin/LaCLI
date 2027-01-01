@@ -38,10 +38,11 @@ export const PROVIDERS = {
     apiKeyEnv: ['ANTHROPIC_API_KEY'],
     models: [
       { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
-      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
-      { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
+      { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
+      { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
+      { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
     ],
-    defaultModel: 'claude-sonnet-4-5',
+    defaultModel: 'claude-sonnet-5-6',
   },
   mistral: {
     name: 'Mistral AI',
@@ -67,6 +68,18 @@ export const PROVIDERS = {
 };
 
 const DEFAULT_PROVIDER = 'ollama';
+
+/** How much a model may think: the words the providers share. */
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** OpenAI lists everything it serves; these are the ones to talk to. */
+const isChatModel = (id) => /^(gpt-|o\d|chatgpt-)/.test(id || '') && !/audio|realtime|image|tts|transcribe|search|instruct|embedding/.test(id);
+
+async function getJson(def, url, key, ms) {
+  const auth = !key ? {} : def.kind === 'anthropic' ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { Authorization: `Bearer ${key}` };
+  const res = await fetch(url, { headers: auth, signal: AbortSignal.timeout(ms) });
+  return res.ok ? res.json() : {};
+}
 
 /**
  * Built-in registry merged with any providers the user defines in their
@@ -192,6 +205,11 @@ export class Config {
     // Before a run ends, the model reviews the evidence in a separate request.
     this.review = this.file.review !== false;
     // Shell command that must succeed before a run counts as done.
+    // How much the model thinks, and how long one reply may be. Both are left to
+    // the provider unless set here.
+    this.effort = EFFORTS.includes(this.file.effort) ? this.file.effort : null;
+    this.maxOutputTokens = Math.floor(positive(this.file.maxOutputTokens, 0)) || null;
+    this.limits = {};
     this.check = typeof this.file.check === 'string' ? this.file.check.trim() : '';
     this.maxRounds = Math.ceil(positive(this.file.maxRounds, 50));
     // Bell and desktop notification when LaCLI needs the user or is done.
@@ -200,18 +218,24 @@ export class Config {
     this.instructions = this.file.instructions !== false;
   }
 
-  /** The window the server itself states for the current model, or null. */
+  /** What the server itself says about the current model. Returns its window in
+   *  tokens, or null, and keeps the other limits in `modelInfo`. */
   async discoverWindow() {
     const def = this.providerDef;
-    if (def.kind !== 'openai') return null;
-    const get = async (url) => {
-      const res = await fetch(url, {
-        headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}, signal: AbortSignal.timeout(4000),
-      });
-      return res.ok ? res.json() : {};
-    };
-    const named = (list) => (list || []).find((m) => (m.id || m.name) === this.modelId);
+    const id = this.modelId;
+    const get = (url) => getJson(def, url, this.apiKey, 4000);
+    const named = (list) => (list || []).find((m) => (m.id || m.name) === id);
     try {
+      if (def.kind === 'anthropic') {
+        const m = await get(`${def.baseURL}/models/${encodeURIComponent(id)}`);
+        const can = m.capabilities;
+        this.limits[`${this.provider}/${id}`] = {
+          ...(m.max_tokens > 0 ? { maxOutput: m.max_tokens } : {}),
+          ...(can?.thinking ? { adaptive: Boolean(can.thinking.types?.adaptive?.supported) } : {}),
+          ...(can?.effort ? { effort: Boolean(can.effort.supported) } : {}),
+        };
+        return m.max_input_tokens || null;
+      }
       if (this.provider === 'ollama') {
         // What the loaded model really runs with, not what it was trained for.
         return windowFromModelEntry(named((await get(`${def.baseURL.replace(/\/v1\/?$/, '')}/api/ps`)).models));
@@ -220,6 +244,9 @@ export class Config {
       return windowFromModelEntry(named(list.data || list.models));
     } catch { return null; }
   }
+
+  /** Limits and abilities the server stated for the current model. */
+  get modelInfo() { return this.limits[`${this.provider}/${this.modelId}`]; }
 
   get providerDef() {
     return this.providers[this.provider];
@@ -286,6 +313,12 @@ export class Config {
     saveConfigFile(this.file);
   }
 
+  setEffort(level) {
+    this.effort = level;
+    if (level) this.file.effort = level; else delete this.file.effort;
+    saveConfigFile(this.file);
+  }
+
   setZen(on) {
     this.zen = on;
     this.file.zen = on;
@@ -311,22 +344,20 @@ export class Config {
   async listModels(providerId = this.provider) {
     const def = this.providers[providerId];
     if (!def) return [];
-    if (def.kind === 'openai' && (!def.models || def.models.length === 0)) {
-      const key = resolveApiKey(def, providerId);
-      try {
-        const res = await fetch(`${def.baseURL}/models`, {
-          headers: key ? { Authorization: `Bearer ${key}` } : {},
-          signal: AbortSignal.timeout(3000),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          const ids = (data.data || data.models || []).map((m) => m.id || m.name);
-          if (ids.length) return ids.map((id) => ({ id, label: id }));
-        }
-      } catch { /* offline: fall through */ }
-      return [];
-    }
-    return def.models || [];
+    const known = def.models || [];
+    const key = resolveApiKey(def, providerId);
+    // A list written in the config is a choice. The built-in ones are only
+    // what to show while the provider cannot be asked.
+    const builtIn = PROVIDERS[providerId] === def;
+    if (known.length && !(builtIn && key)) return known;
+    try {
+      const data = await getJson(def, `${def.baseURL}/models${def.kind === 'anthropic' ? '?limit=1000' : ''}`, key, 3000);
+      const live = (data.data || data.models || [])
+        .filter((m) => m.capabilities?.completion_chat !== false && (providerId !== 'openai' || isChatModel(m.id)))
+        .map((m) => ({ id: m.id || m.name, label: m.display_name || m.id || m.name }));
+      if (live.length) return live;
+    } catch { /* offline: fall through */ }
+    return known;
   }
 
   /**

@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { copyToClipboard } from './clipboard.js';
-import { CONFIG_PATH, anthropicKeySource } from './config.js';
+import { CONFIG_PATH, EFFORTS, anthropicKeySource } from './config.js';
 import { detectTheme, paletteFromGnome, paint } from './theme.js';
 
 export const Panels = (Base) => class extends Base {
@@ -303,6 +303,14 @@ export const Panels = (Base) => class extends Base {
       }
     }
     this.renderer.appendText(paint('dim', '  nothing to copy yet', this.palette));
+  }
+
+  cmdEffort(args) {
+    const level = (args || '').trim().toLowerCase();
+    const say = (role, s) => this.renderer.appendText(paint(role, `  ${s}`, this.palette));
+    if (level && level !== 'default' && !EFFORTS.includes(level)) { say('err', `usage: /effort ${EFFORTS.join('|')}|default`); return; }
+    if (level) this.cfg.setEffort(level === 'default' ? null : level);
+    say('dim', `effort: ${this.cfg.effort || 'default of the provider'}`);
   }
 
   /** /undo: put back what the last message changed through write and edit. */

@@ -17,6 +17,7 @@ export function estimateTokens(messages = []) {
   for (const m of messages) {
     if (!m || typeof m !== 'object') continue;
     chars += typeof m.content === 'string' ? m.content.length : 0;
+    if (typeof m.native?.value === 'string') chars += m.native.value.length; // reasoning that goes back
     for (const tc of m.tool_calls || []) {
       chars += (tc?.function?.arguments || '').length + (tc?.function?.name || '').length + 24;
     }
@@ -30,7 +31,8 @@ export function estimateTokens(messages = []) {
  *  people actually deploy these models with; a wrong guess is corrected the
  *  first time the server complains (see contextLimitFromError). */
 export const CONTEXT_TABLE = [
-  [/claude.*(opus|sonnet|haiku)/i, 200000],
+  [/claude-(2|3|instant)|claude-(opus|sonnet|haiku)-4(-[015])?(-\d{8})?$/i, 200000],
+  [/claude.*(opus|sonnet|haiku|fable|mythos)/i, 1000000],
   [/\bgpt-4\.1(nano|-mini)?\b/i, 1000000],
   [/\bgpt-(4o|4\.1|5|5\.1)\b/i, 128000],
   [/\bo[1-4](-mini|-preview)?\b/i, 200000],

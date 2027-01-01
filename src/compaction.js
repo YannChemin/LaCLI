@@ -106,7 +106,7 @@ export const Compaction = (Base) => class extends Base {
   /** Ask the server for the window, once per model, without holding anyone up. */
   async discoverWindow() {
     const id = this.cfg.modelId || '';
-    if (!id || this.cfg.contextWindowOverride || this.windowAsked === id || !this.cfg.discoverWindow) return;
+    if (!id || this.windowAsked === id || !this.cfg.discoverWindow) return;
     this.windowAsked = id;
     const tokens = await this.cfg.discoverWindow();
     if (tokens && id === this.cfg.modelId) { this.learnWindow(tokens); this.updateStatus(); }
@@ -303,6 +303,7 @@ export const Compaction = (Base) => class extends Base {
       if (ev.type === 'usage') {
         this.usage.prompt += ev.usage.prompt_tokens || 0;
         this.usage.completion += ev.usage.completion_tokens || 0;
+        this.usage.cached = (this.usage.cached || 0) + (ev.usage.cached_tokens || 0);
       }
     }
     return answer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
@@ -336,6 +337,11 @@ export const Compaction = (Base) => class extends Base {
     lines.push(paint('dim', `  ${this.compactRule()} · auto-compact ${this.cfg.autoCompact ? 'on' : 'off'} (/compact on|off)`, p));
     if (this.ctx.reported) {
       lines.push(paint('dim', `  last prompt the server counted: ${formatTokens(this.ctx.reported)} tokens`, p));
+    }
+    const { prompt, cached } = this.usage;
+    if (prompt) {
+      lines.push(paint('dim', cached ? `  ${Math.round((cached / prompt) * 100)}% of all prompt tokens this session came from the server's cache`
+        : '  the server has not reported any cached prompt tokens', p));
     }
     this.renderer.append(lines);
     this.updateStatus();
