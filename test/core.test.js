@@ -1832,3 +1832,15 @@ test('sessions: saved when a turn begins, and not at all when nothing was said',
   for (const [id, messages] of [['empty', []], ['used', [{ role: 'user', content: 'x' }]]]) writeFileSync(join(home, `${id}.json`), JSON.stringify({ id, cwd: home, messages, transcript: [] }));
   assert.deepEqual((await discoverSessions(home, home, home)).map((s) => s.id), ['used']);
 });
+
+test('config: notifications only when asked for', () => {
+  const url = new URL('../src/config.js', import.meta.url).href;
+  const notify = (file) => {
+    const dir = mkdtempSync(join(tmpdir(), 'lacli-conf-'));
+    mkdirSync(join(dir, 'lacli'));
+    writeFileSync(join(dir, 'lacli', 'config.json'), JSON.stringify(file));
+    return execFileSync(process.execPath, ['--input-type=module', '-e', `const { Config } = await import('${url}'); console.log(new Config().notify)`],
+      { env: { ...process.env, XDG_CONFIG_HOME: dir }, encoding: 'utf8' }).trim();
+  };
+  assert.deepEqual([{}, { notify: false }, { notify: true }].map(notify), ['false', 'false', 'true']);
+});

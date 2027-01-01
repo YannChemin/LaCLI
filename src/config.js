@@ -227,7 +227,8 @@ export class Config {
     // /undo covers shell commands too (src/snapshot.js).
     this.snapshots = this.file.snapshots !== false;
     // Bell and desktop notification when LaCLI needs the user or is done.
-    this.notify = this.file.notify !== false;
+    // Off unless asked for.
+    this.notify = this.file.notify === true;
     // AGENTS.md / CLAUDE.md of the project go into the system prompt.
     this.instructions = this.file.instructions !== false;
   }

@@ -1,3 +1,10 @@
+lacli (0.3.11) unstable; urgency=medium
+
+  * Bell and desktop notifications are off by default; "notify": true in the
+    config turns them on.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 12:29:43 +0100
+
 lacli (0.3.10) unstable; urgency=medium
 
   * A session in which nothing was said is no longer saved, and those saved

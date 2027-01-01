@@ -103,7 +103,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.10_all.deb
+sudo dpkg -i dist/lacli_0.3.11_all.deb
 lacli
 ```
 
@@ -388,7 +388,8 @@ agent at its next step. Errors of the model server are retried, with growing pau
 - the model server stays away, or you press `esc`.
 
 Type `continue` to resume a paused run, also after `lacli -c` in a later session.
-A bell and a desktop notification tell you when a run ends or needs you.
+With `"notify": true` in the config, a bell and a desktop notification tell you when
+a run ends or needs you.
 
 ### The TODO.md format
 
@@ -634,7 +635,7 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `review` | `true` | review the evidence before a run ends |
 | `unattended` | `true` | runs do not stop for approvals |
 | `maxRounds` | `50` | reviews and failed checks before a run pauses |
-| `notify` | `true` | bell and desktop notification when LaCLI needs you or is done |
+| `notify` | `false` | bell and desktop notification when LaCLI needs you or is done |
 | `instructions` | `true` | read `AGENTS.md` / `CLAUDE.md` |
 | `stallSeconds` | `290` | silence from the server before a retry; more than 300 has no effect |
 | `jobWakeLimit` | `10` | turns that jobs may start between two of your messages |

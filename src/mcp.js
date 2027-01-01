@@ -191,7 +191,7 @@ export class McpManager {
     await rpc.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'lacli', version: '0.3.10' },
+      clientInfo: { name: 'lacli', version: '0.3.11' },
     }, 20000);
     rpc.notify('notifications/initialized', {});
     const entry = { rpc, launch, tools: null, proc };
