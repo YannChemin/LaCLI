@@ -147,6 +147,15 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     this.noteFiles = files;
   }
 
+  /** What of the hooks holds. A guard with a typing error must not look alive. */
+  sayHooks() {
+    const { hooks, hookErrors: wrong = [] } = this.cfg;
+    const have = Object.entries(hooks || {}).filter(([, l]) => l.length).map(([m, l]) => `${l.length} ${m}`);
+    if (have.length) this.renderer.appendText(paint('dim', `  hooks: ${have.join(', ')}`, this.palette));
+    for (const w of wrong) this.renderer.appendText(paint('err', `  a hook in the config does not work: ${w}`, this.palette));
+    return !wrong.length;
+  }
+
   async start() {
     this.term.enter();
     this.term.hideCursor();
@@ -186,6 +195,7 @@ export class App extends Panels(Approvals(Runs(Agent(Compaction(Object))))) {
     if (this.noteFiles.length) {
       this.renderer.appendText(paint('dim', `  instructions: ${this.noteFiles.join(', ')}`, this.palette));
     }
+    this.sayHooks();
     this.discoverWindow();
 
     // Offer the folder we were launched in. aider and opencode both assume

@@ -9,6 +9,7 @@ import { formatDuration, lastLines } from './jobs.js';
 import { paint } from './theme.js';
 import { TODO_FORMAT, TASK_STATUS_DEF, mentionsTodo } from './todo.js';
 import { TOOL_DEFS, runTool } from './tools.js';
+import { afterTool, beforeTool, hooksFor, whenDone } from './hooks.js';
 import { folderNotes } from './instructions.js';
 import { EXPLORE_DEF, explore, sideBySide } from './explore.js';
 import { estimateTokens, contextLimitFromError, isContextOverflow, formatTokens } from './context.js';
@@ -282,8 +283,8 @@ export const Agent = (Base) => class extends Base {
     // Asked again at every step: a TODO run has no limit, and may end midway.
     const maxSteps = () => (this.run ? Infinity : this.cfg.maxSteps || 50);
     if (this.run) this.run.idle = 0;
+    let result = 'continue';
     try {
-      let result = 'continue';
       for (let i = 0; i < maxSteps() && result === 'continue'; i++) {
         if (!this.deliverQueued()) { result = 'done'; break; }
         this.deliverNotices();
@@ -303,6 +304,7 @@ export const Agent = (Base) => class extends Base {
       }
     } catch (err) {
       this.handleError(err);
+      result = err.name === 'AbortError' ? 'interrupted' : 'failed';
       if (this.converting) this.converting.ended = 'error';
       else if (this.run) {
         this.pauseRun(`the model could not be reached: ${err.message.slice(0, 120)}`);
@@ -317,6 +319,7 @@ export const Agent = (Base) => class extends Base {
       this.updateStatus();
       this.saveSession();
       this.refreshPrompt();
+      this.hooksDone({ interrupted: 'stopped', failed: 'failed', continue: 'paused' }[result] || (this.pausedRun ? 'paused' : 'done'));
       // Lines queued with Enter while the LLM ran go out next, in order.
       if (this.queuedInputs.length) {
         const next = this.queuedInputs.shift();
@@ -527,6 +530,18 @@ export const Agent = (Base) => class extends Base {
         continue;
       }
 
+      const reason = await beforeTool(this.cfg.hooks, name, args, { cwd: this.cwd, signal: this.abort?.signal });
+      if (this.abort?.signal.aborted) {
+        this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
+        return 'interrupted';
+      }
+      if (reason) {
+        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: `Not run: a hook of the user refuses this call. Do not look for a way around it. It says:\n${reason}` });
+        this.transcriptLog.push({ role: 'tool', text: `refused by a hook: ${summary}\n${reason.slice(0, 600)}` });
+        this.renderer.appendText(paint('warn', `  ⊘ ${summary} — refused by a hook: ${reason.split('\n')[0].slice(0, 200)}`, this.palette));
+        continue;
+      }
+
       let approved = decision.effect === 'allow';
       if (!approved) approved = await this.confirmTool(name, summary, args, decision);
       if (!approved) {
@@ -571,7 +586,7 @@ export const Agent = (Base) => class extends Base {
         this.renderer.appendTool(paint(res.failed ? 'warn' : 'dim', `  ⚙ ${head}`, this.palette),
           [...res.calls.slice(0, 40).map((c) => paint('dim', `  │ · ${c}`, this.palette)), ...toolOutputLines(res.report, this.palette)]);
         this.transcriptLog.push({ role: 'tool', text: `${head}\n${res.report.slice(0, 600)}` });
-        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: res.report });
+        this.messages.push({ role: 'tool', tool_call_id: tc.id, content: res.report + await this.hooksAfter(name, args, res.report) });
         this.updateStatus();
         continue;
       }
@@ -583,6 +598,8 @@ export const Agent = (Base) => class extends Base {
         cwd: this.cwd, jobs: this.jobs, signal: this.abort?.signal, goal: this.goal, epoch: this.jobEpoch,
         writeFolders: this.policy.folders(), approved: true, editChecks: this.cfg.editChecks,
       });
+      // Before /undo looks: what a formatter does belongs to the change.
+      const hooked = await this.hooksAfter(name, args, output);
       if (name === 'write' || name === 'edit') this.undo?.written();
       if (before) await this.noteChanges(before);
       this.updateStatus();
@@ -602,7 +619,7 @@ export const Agent = (Base) => class extends Base {
         cwd: this.cwd, messages: this.messages, window: this.ctx.window, allowed: (file) => this.policy.opensFreely(file),
       });
       if (notes.files.length) this.renderer.appendText(paint('dim', `  instructions: ${notes.files.join(', ')}`, this.palette));
-      this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output + notes.text });
+      this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output + hooked + notes.text });
       // Esc during a tool stops here; repairToolCalls answers the other calls.
       if (this.abort?.signal.aborted) {
         this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));
@@ -612,6 +629,24 @@ export const Agent = (Base) => class extends Base {
     if (signal === 'review') return this.review();
     if (!signal && this.run?.idle >= MAX_IDLE_REPLIES) return this.keepGoing();
     return signal || 'continue';
+  }
+
+  /** Run the user's hooks after a tool call; returns what the model is told. */
+  async hooksAfter(name, args, output) {
+    const { text, lines } = await afterTool(this.cfg.hooks, name, args, output, { cwd: this.cwd, signal: this.abort?.signal });
+    for (const line of lines) this.renderer.appendText(paint(line.startsWith('hook failed') ? 'warn' : 'dim', `  ${line}`, this.palette));
+    return text;
+  }
+
+  /** It is the user's turn: run their hooks for that, without waiting. */
+  hooksDone(state) {
+    if (!this.cfg.hooks?.done.length || this.converting || this.queuedInputs.length) return;
+    if (state === 'done' && this.liveNotices().some((n) => n.wake)) return;
+    // A run goes on by itself when its jobs end.
+    if (state === 'done' && this.run && this.jobs.running().some((j) => j.epoch === this.jobEpoch)) return;
+    this.hooksBusy = whenDone(this.cfg.hooks, state, this.goal, { cwd: this.cwd }).then((problems) => {
+      for (const p of problems) this.renderer.appendText(paint('warn', `  ${p}`, this.palette));
+    }).finally(() => { this.hooksBusy = null; });
   }
 
   countUsage(u) {
@@ -626,7 +661,7 @@ export const Agent = (Base) => class extends Base {
     const due = [];
     for (const tc of calls) {
       if (tc.function.name !== 'explore') break;
-      if (due.length && this.policy.decide('explore', {}).effect !== 'allow') break;
+      if (due.length && (this.policy.decide('explore', {}).effect !== 'allow' || hooksFor(this.cfg.hooks?.before, 'explore', {}, this.cwd).length)) break;
       due.push(tc);
     }
     const doing = new Map();
@@ -643,6 +678,7 @@ export const Agent = (Base) => class extends Base {
       try {
         return await explore(this.cfg, task, {
           cwd: this.cwd, rules: this.cfg.permissionRules || [], window: this.ctx.window, signal: this.abort?.signal,
+          before: (tool, args) => beforeTool(this.cfg.hooks, tool, args, { cwd: this.cwd, signal: this.abort?.signal }),
           onCall: (text) => show(tc, text), onUsage: (u) => this.countUsage(u),
         });
       } finally { show(tc, ''); }

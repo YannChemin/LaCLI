@@ -49,14 +49,15 @@ const BUILT_IN = {
 // JSON with comments goes by the same extension in these.
 const LOOSE_JSON = /^([tj]sconfig.*|settings|launch|tasks|extensions|keybindings|devcontainer)\.json$|\.code-workspace$/;
 
-/** Output and exit code. `code` is null when it could not run or took too long. */
-function run([cmd, ...args], { signal, env, cwd } = {}) {
+/** Output and exit code. `code` is null when it could not run or took too long.
+ *  `leaves`: it may leave something running in the background behind. */
+export function runCommand([cmd, ...args], { signal, env, cwd, input, ms = TIMEOUT, leaves = false } = {}) {
   return new Promise((done) => {
     let out = '';
     let child;
     try {
       // Its own process group, so that a slow one can be stopped as a whole.
-      child = spawn(cmd, args, { cwd: cwd || tmpdir(), env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      child = spawn(cmd, args, { cwd: cwd || tmpdir(), env: { ...process.env, ...env }, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], detached: true });
     } catch { done({ code: null, out }); return; }
     let finished = false;
     const end = (code) => {
@@ -70,13 +71,18 @@ function run([cmd, ...args], { signal, env, cwd } = {}) {
       try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ }
       end(null);
     };
-    const timer = setTimeout(stop, TIMEOUT);
+    const timer = setTimeout(stop, ms);
     signal?.addEventListener('abort', stop, { once: true });
     const take = (d) => { if (out.length < 50_000) out += d; };
     child.stdout.on('data', take);
     child.stderr.on('data', take);
     child.on('error', () => end(null)); // not installed
     child.on('close', end);
+    if (leaves) child.on('exit', (code) => setTimeout(() => { end(code ?? 1); child.stdout.destroy(); child.stderr.destroy(); }, 200));
+    if (input !== undefined) {
+      child.stdin.on('error', () => {}); // it need not read it
+      child.stdin.end(input);
+    }
     if (signal?.aborted) stop();
   });
 }
@@ -98,7 +104,7 @@ export async function checkFile(file, { checks = true, signal, cwd } = {}) {
   const own = typeof checks === 'object' ? checks[ext] : undefined;
   if (own === false) return null;
   if (typeof own === 'string' && own.trim()) {
-    const { code, out } = await run(['sh', '-c', own], { signal, cwd, env: { FILE: file } });
+    const { code, out } = await runCommand(['sh', '-c', own], { signal, cwd, env: { FILE: file } });
     return code === null ? null : code === 0 ? '' : tidy(out) || `exit ${code}: ${own}`;
   }
   if (ext === '.json') {
@@ -107,7 +113,7 @@ export async function checkFile(file, { checks = true, signal, cwd } = {}) {
   }
   const command = BUILT_IN[ext]?.(file, text);
   if (!command) return null;
-  const { code, out } = await run(command, { signal });
+  const { code, out } = await runCommand(command, { signal });
   if (code === null || code === 127) return null;
   // bash only warns about a here-document that never ends.
   return code !== 0 || /here-document at line/.test(out) ? tidy(out) || `exit ${code}` : '';

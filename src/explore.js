@@ -91,7 +91,7 @@ const pause = (ms, signal) => new Promise((done) => {
  * it was interrupted. `onCall(text)` tells what it is doing, `onUsage(usage)`
  * what a request cost.
  */
-export async function explore(cfg, task, { cwd, rules = [], window = 0, signal, onCall = () => {}, onUsage = () => {} }) {
+export async function explore(cfg, task, { cwd, rules = [], window = 0, signal, before = async () => '', onCall = () => {}, onUsage = () => {} }) {
   const policy = new Policy({ mode: 'plan', rules, cwd, interactive: false });
   const tools = policy.visibleTools(DEFS);
   const system = { role: 'system', content: `${PROMPT}\n\n${projectNotes(cwd, { read: false }).text}` };
@@ -187,7 +187,8 @@ export async function explore(cfg, task, { cwd, rules = [], window = 0, signal, 
         if (!parsed[i]) return 'Error: invalid JSON arguments';
         const args = parsed[i];
         const line = `${name} ${args.command ?? args.pattern ?? args.path ?? args.tool ?? args.server ?? ''}${args.pattern && args.path ? ` in ${args.path}` : ''}`.trim().split('\n')[0].slice(0, 160);
-        const no = refusal(policy, name, args);
+        let no = refusal(policy, name, args);
+        if (!no) no = (await before(name, args)).slice(0, 2000) && 'a hook of the user refuses it';
         calls.push(no ? `⊘ ${line}` : line);
         onCall(line);
         return no ? `Not run: ${no}.` : call(name, args, { cwd, signal, jobs });

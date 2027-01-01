@@ -170,3 +170,11 @@ test('explore: offered in plan mode, hidden by the setting, other model on reque
   await explore(s.cfg, 'q', { cwd: tmp() });
   assert.deepEqual(s.requests.map((r) => r.model), ['small', 'm']);
 });
+
+test('explore: a hook that refuses holds for the helper too', async (t) => {
+  const cwd = tmp();
+  writeFileSync(join(cwd, 'a.js'), 'x');
+  const s = await server(t, (body, n) => (n === 1 ? { calls: [['read', { path: 'a.js' }], ['glob', { pattern: '*' }]] } : { text: 'ok' }));
+  await explore(s.cfg, 'q', { cwd, before: async (name) => (name === 'read' ? 'no' : '') });
+  assert.deepEqual(results(s.requests[1]), ['Not run: a hook of the user refuses it.', 'a.js']);
+});

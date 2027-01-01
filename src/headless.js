@@ -36,12 +36,15 @@ const WAIT_LIMIT = 30 * 60_000;
 /** Returns the exit status: 0 done, 1 failed, 2 stopped before the end because
  *  the run needs a decision or made no progress. */
 export async function runHeadless(app, prompt, { goal = false, check } = {}) {
+  // Nobody would see that a guard is missing.
+  if (!app.sayHooks()) return 1;
   await app.loadSession();
   await app.onSubmit(prompt, { goal, check });
   const end = Date.now() + WAIT_LIMIT;
   const busy = () => app.running || app.commandBusy || app.queuedInputs.length || app.liveNotices().some((n) => n.wake && !n.held)
     || (app.jobs.running().some((j) => j.epoch === app.jobEpoch) && Date.now() < end);
   while (busy()) await new Promise((r) => { setTimeout(r, 100); });
+  if (app.hooksBusy) await app.hooksBusy;
   app.saveSession();
   for (const j of app.jobs.running()) process.stderr.write(`job ${j.id} is still running (stop it with: kill -- -${j.pid})\n`);
   if (app.failed) return 1;

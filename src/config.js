@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { readHooks } from './hooks.js';
 import { loadConfigFile, saveConfigFile, CONFIG_PATH, PERMISSIONS_PATH } from './theme.js';
 import { modeNamed, expandPermissions, DEFAULT_MODE } from './policy.js';
 import { windowFromModelEntry } from './context.js';
@@ -219,6 +220,10 @@ export class Config {
     // with the model in use or another one of the same provider.
     this.explore = this.file.explore !== false;
     this.exploreModel = typeof this.file.exploreModel === 'string' ? this.file.exploreModel.trim() : '';
+    // Commands of the user at set moments (src/hooks.js).
+    const { hooks, errors } = readHooks(this.file.hooks);
+    this.hooks = hooks;
+    this.hookErrors = errors;
     // /undo covers shell commands too (src/snapshot.js).
     this.snapshots = this.file.snapshots !== false;
     // Bell and desktop notification when LaCLI needs the user or is done.

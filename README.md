@@ -68,6 +68,8 @@ That's the whole interface.
   full, LaCLI removes old tool output and, if that is not enough, replaces the
   older conversation by a handover. See
   [Context window](#context-window--auto-compact).
+- **Hooks** — your own commands before or after a tool call, or when the agent is
+  done. See [Hooks](#hooks).
 - **Helpers** — for a question that takes many searches, the agent sends a
   read-only helper and gets only its report, which keeps the conversation
   short. See [Helpers](#helpers).
@@ -101,7 +103,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.8_all.deb
+sudo dpkg -i dist/lacli_0.3.9_all.deb
 lacli
 ```
 
@@ -625,6 +627,7 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a run) |
 | `explore` | `true` | read-only helpers, see [Helpers](#helpers) |
 | `exploreModel` | the model in use | another model of the same provider for the helpers |
+| `hooks` | — | your own commands at set moments, see [Hooks](#hooks) |
 | `snapshots` | `true` | let `/undo` cover shell commands too, see [Undo](#undo) |
 | `editChecks` | `true` | look for errors in each file the agent changes, see [below](#checks-after-an-edit) |
 | `check` | — | command that must succeed before a run counts as done |
@@ -740,6 +743,42 @@ than 0 means an error, and the output goes to the model:
 { "editChecks": { ".py": "ruff check \"$FILE\"", ".tex": "chktex -q \"$FILE\"", ".json": false } }
 ```
 
+### Hooks
+
+`hooks` in `~/.config/lacli/config.json` names shell commands that LaCLI runs at three
+moments. They are read at startup, and only from there: a project cannot bring its own.
+
+```json
+{
+  "hooks": {
+    "before": [{ "tool": "bash", "match": "make install *", "run": "echo 'I install myself'; exit 1" }],
+    "after":  [{ "tool": ["write", "edit"], "match": "*.py", "run": "ruff format -q \"$FILE\"" }],
+    "done":   [{ "run": "paplay ~/done.ogg" }]
+  }
+}
+```
+
+| Moment | When | What the exit code does |
+|---|---|---|
+| `before` | before a tool call, and before you are asked about it | 0 lets it through; anything else, or taking too long, refuses it, and the output tells the agent why |
+| `after` | after a tool call | 0 is silent; otherwise the output goes to the agent |
+| `done` | when the agent stops and it is your turn | a failure is shown to you |
+
+- `tool` is the name of a tool or a list of them, `match` a pattern or a list, as in
+  [Rules](#rules): part of a command line, a path, or `server:tool`. Without them a hook is
+  for every call. `timeout` is in seconds (60).
+- A hook runs with `sh` in the launch folder. It gets `$FILE` (full path, for `read`, `write`
+  and `edit`), `$COMMAND` (for `bash`), `$LACLI_TOOL`, `$LACLI_HOOK`, for `done` also
+  `$LACLI_STATE` (`done`, `paused`, `stopped`, `failed`), and everything as JSON on its
+  standard input. Put quotes around the variables.
+- When a formatter changes the file, the agent is told to read it again, and `/undo` covers it.
+- Hooks run without a question, in every mode. Those in `before` hold for
+  [helpers](#helpers) too. `after` is not run for background jobs or failed edits.
+- A hook with an error in its settings is reported at startup and does not run; `lacli -p`
+  then refuses to start.
+- To close something for good, a `deny` [rule](#rules) is simpler than a hook. Neither stops a
+  script the agent wrote from doing the same thing in another way.
+
 ## Layout
 
 ```
@@ -767,6 +806,7 @@ src/compaction.js keeping the conversation inside the window
 src/approvals.js  approval prompt, questions, plans, modes
 src/panels.js     the other commands
 src/explore.js    read-only helpers
+src/hooks.js      the user's commands before and after tool calls
 src/undo.js       /undo and /redo
 src/snapshot.js   what shell commands changed, for /undo
 src/check.js      look at a file after each change

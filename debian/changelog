@@ -1,3 +1,11 @@
+lacli (0.3.9) unstable; urgency=medium
+
+  * Hooks: commands of the user that run before a tool call (and can refuse
+    it), after one (formatters, checks) and when the agent is done. "hooks"
+    in the config; never taken from a project.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 12:01:36 +0100
+
 lacli (0.3.8) unstable; urgency=medium
 
   * The AGENTS.md or CLAUDE.md of a folder below the launch folder is given to

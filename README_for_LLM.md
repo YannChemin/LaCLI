@@ -39,6 +39,9 @@ src/risk.js           shell reader and riskOf(): what `auto` must ask about
 src/explore.js        the `explore` tool: a helper with its own messages, loop and retries.
                       refusal() is its gate: a fixed tool list and inferredAllow() first, which
                       no rule can open, then plan mode with the user's rules. Keep both
+src/hooks.js          the user's commands before/after a tool call and when done. Only
+                      from the user's config, never from a project. `before` fails closed.
+                      `after` runs before undo.written(), so /undo covers formatters
 src/undo.js           /undo and /redo. Per file the state before and after the agent's changes,
                       as git blob id and mode. What no longer looks as the agent left it is
                       never written or removed
@@ -90,6 +93,7 @@ test/edit.test.js     replaceOnce (line endings, literal text) and the checks
 test/undo.test.js     snapshots, /undo and /redo on real folders
 test/explore.test.js  the helper: what it may do, endings, side by side, Esc
 test/notes.test.js   notes of subfolders
+test/hooks.test.js   hooks: the setting, matching, refusing, formatters, done
 test/fake.js          the scripted model server and an App without a screen
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen
