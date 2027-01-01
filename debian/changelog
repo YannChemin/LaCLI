@@ -1,3 +1,12 @@
+lacli (0.3.3) unstable; urgency=medium
+
+  * Answers are shown as the model wrote them: no colour codes in the text of
+    code blocks, no &lt; and &amp;, and no lost asterisks in inline code.
+  * Code blocks colour strings, and comments by language. Headings, quotes and
+    bold text keep their style after inline code.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 11:09:03 +0100
+
 lacli (0.3.2) unstable; urgency=medium
 
   * Prompt caching with every provider that has it: marks for Claude (also

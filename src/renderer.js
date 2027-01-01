@@ -560,7 +560,7 @@ export function renderMarkdown(text, palette) {
     const header = codeLang ? paint('dim', `┌ ${codeLang}`, p) : paint('dim', '┌', p);
     out.push(header);
     for (const cl of codeBuf) {
-      out.push(`${paint('dim', '│', p)} ${highlightCode(cl, p)}`);
+      out.push(`${paint('dim', '│', p)} ${highlightCode(cl, p, codeLang)}`);
     }
     out.push(paint('dim', '└', p));
     codeBuf = [];
@@ -581,9 +581,7 @@ export function renderMarkdown(text, palette) {
     // Headings
     const h = line.match(/^(#{1,4})\s+(.*)/);
     if (h) {
-      const level = h[1].length;
-      const sizes = ['', '', '', ''];
-      out.push(paint('accent', inlineMd(h[2], p), p, { bold: true }));
+      out.push(inlineMd(h[2], p, fg(p.accent) + BOLD));
       continue;
     }
     // Lists
@@ -596,7 +594,7 @@ export function renderMarkdown(text, palette) {
     // Blockquote
     const bq = line.match(/^>\s?(.*)/);
     if (bq) {
-      out.push(`${paint('dim', '▎ ', p)}${paint('dim', inlineMd(bq[1], p), p, { italic: true })}`);
+      out.push(`${paint('dim', '▎ ', p)}${inlineMd(bq[1], p, fg(p.dim) + ITALIC)}`);
       continue;
     }
     // Horizontal rule
@@ -610,29 +608,58 @@ export function renderMarkdown(text, palette) {
   return out;
 }
 
-function inlineMd(text, p) {
-  let s = text
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  // code spans
-  s = s.replace(/`([^`]+)`/g, (_, code) => fg(p.accent2) + code + RESET);
-  // bold
-  s = s.replace(/\*\*([^*]+)\*\*/g, (_, t) => BOLD + t + RESET);
-  // italic
-  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, (_, pre, t) => pre + ITALIC + t + RESET);
-  // links -> text (url)
-  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) =>
-    fg(p.accent) + label + RESET + paint('dim', ` (${url})`, p));
-  return s;
+/** One piece of inline Markdown: code, bold italic, bold, italic, link. A `**`
+ *  after a slash is a glob, and a `*` inside a word is a product. */
+const INLINE = new RegExp([
+  /(?<ticks>`+)(?<code>.+?)(?<!`)\k<ticks>(?!`)/,
+  /(?<![*/])\*\*\*(?=[^\s*])(?<both>(?:`[^`]*`|[^`])+?)(?<![\s/])\*\*\*/,
+  /(?<![*/])\*\*(?=[^\s*])(?<bold>(?:`[^`]*`|[^`])+?)(?<![\s/])\*\*/,
+  /(?<![\w*/])\*(?=[^\s*])(?<italic>(?:`[^`]*`|[^*`])+)(?<!\s)\*(?![\w*])/,
+  /\[(?<label>[^\]]+)\]\((?<url>(?:[^()\s]|\([^()\s]*\))+)\)/,
+].map((r) => r.source).join('|'), 'g');
+
+/** Style inline Markdown. The source is split once and every piece is styled
+ *  once: a second pass would read the colour codes of the first as text. `base`
+ *  is the style around it, which has to come back after each piece. */
+function inlineMd(text, p, base = '') {
+  const plain = (t) => (t && base ? base + t + RESET : t);
+  let out = '';
+  let at = 0;
+  for (const m of text.matchAll(INLINE)) {
+    const g = m.groups;
+    out += plain(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    if (g.code !== undefined) out += base + fg(p.accent2) + g.code + RESET;
+    else if (g.both !== undefined) out += inlineMd(g.both, p, base + BOLD + ITALIC);
+    else if (g.bold !== undefined) out += inlineMd(g.bold, p, base + BOLD);
+    else if (g.italic !== undefined) out += inlineMd(g.italic, p, base + ITALIC);
+    else out += inlineMd(g.label, p, base + fg(p.accent)) + paint('dim', ` (${g.url})`, p);
+  }
+  return out + plain(text.slice(at));
 }
 
-const KEYWORDS = /\b(const|let|var|function|return|if|else|for|while|import|export|from|class|def|print|async|await|try|catch|finally|throw|new|this|self|None|True|False|null|true|false|undefined|in|of|not|and|or|elif|lambda|yield|with|as|pass|raise|except|interface|type|enum|struct|pub|fn|mut|impl|match|case|default|switch|do|goto|break|continue|require|module|package)\b/g;
+const KEYWORDS = 'const|let|var|function|return|if|else|for|while|import|export|from|class|def|print|async|await|try|catch|finally|throw|new|this|self|None|True|False|null|true|false|undefined|in|of|not|and|or|elif|lambda|yield|with|as|pass|raise|except|interface|type|enum|struct|pub|fn|mut|impl|match|case|default|switch|do|goto|break|continue|require|module|package';
 
-function highlightCode(line, p) {
-  // Escape then colorize strings, comments, numbers, keywords. Very light.
-  let s = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  s = s.replace(/(&quot;|&#39;)(.*?)\1/g, (m) => fg(p.accent2) + m + RESET);
-  s = s.replace(/(\/\/.*$|#.*$)/gm, (m) => fg(p.dim) + ITALIC + m + RESET);
-  s = s.replace(KEYWORDS, (m) => fg(p.accent) + BOLD + m + RESET);
-  s = s.replace(/\b(\d+(\.\d+)?)\b/g, (m) => fg(p.warn) + m + RESET);
-  return s;
+// Which mark starts a comment. Without a known language, both do.
+const HASH_LANGS = /^(ba|z|fi)?sh$|^(shell|console|py|python\d?|rb|ruby|r|perl|pl|ya?ml|toml|ini|conf|make|makefile|cmake|dockerfile)$/i;
+const SLASH_LANGS = /^([cm]?[jt]sx?|javascript|typescript|c|h|cc|cpp|cxx|hpp|cs|java|kotlin|go|rust|rs|swift|php|scala|json[c5]?|opencl|cl)$/i;
+
+const codeTokens = (marks) => new RegExp([
+  `(?<comment>(?<=^|\\s)(?:${marks}).*$)`,
+  /(?<string>"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/.source,
+  `(?<keyword>\\b(?:${KEYWORDS})\\b)`,
+  /(?<number>\b\d+(?:\.\d+)?\b)/.source,
+].join('|'), 'g');
+const HASH_TOKENS = codeTokens('#');
+const SLASH_TOKENS = codeTokens('//');
+const ANY_TOKENS = codeTokens('#|//');
+
+/** Colour one line of code. Only colours are added: the text stays what it was. */
+function highlightCode(line, p, lang = '') {
+  const tokens = HASH_LANGS.test(lang) ? HASH_TOKENS : SLASH_LANGS.test(lang) ? SLASH_TOKENS : ANY_TOKENS;
+  return line.replace(tokens, (m, ...rest) => {
+    const g = rest.at(-1);
+    const style = g.comment ? fg(p.dim) + ITALIC : g.string ? fg(p.accent2) : g.keyword ? fg(p.accent) + BOLD : fg(p.warn);
+    return style + m + RESET;
+  });
 }

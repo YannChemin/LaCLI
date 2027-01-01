@@ -1742,3 +1742,45 @@ test('regression: "writes" in config.json opens folders outside the launch folde
   ]);
   assert.equal(readFileSync(join(home, 'open', 'a.txt'), 'utf8'), 'x');
 });
+
+// --- what the model wrote is what the screen shows --------------------------
+
+const shown = (md) => renderMarkdown(md, themeFor('dark')).map((l) => sanitizeLine(l).replace(/\x1b\[[0-9;]*m/g, ''));
+
+test('renderMarkdown: code blocks show the source, character for character', () => {
+  const code = [
+    '[[ $p == /* ]] || die "source \\"$p\\" is not an absolute path; (mirror to $DEST/${p##*/})"',
+    'if (a < b && c > 2) return x[38] & 0xff; // not "this" 1',
+    "s = 'it\\'s 3' + f\"{n:0.2f}\"  # for 10 %", 'a // b', '&lt; &amp; **x** *y* `z` [a](b)',
+    '#include <stdio.h>', 'url=http://a.b/#c', "don't", '"open', '', '  indented 1.5e3',
+  ];
+  for (const lang of ['', 'bash', 'js', 'python', 'whatever']) {
+    assert.deepEqual(shown(`\`\`\`${lang}\n${code.join('\n')}\n\`\`\``).slice(1, -1), code.map((l) => `│ ${l}`), lang);
+  }
+  // The text of the real sources too, which hold every odd case there is.
+  for (const f of ['src/renderer.js', 'src/approval.js', 'test/smoke.py']) {
+    const lines = readFileSync(new URL(`../${f}`, import.meta.url), 'utf8').split('\n').filter((l) => !/^\s*```|[\x00-\x1f]/.test(l));
+    assert.deepEqual(shown(`\`\`\`\n${lines.join('\n')}\n\`\`\``).slice(1, -1), lines.map((l) => `│ ${l}`), f);
+  }
+});
+
+test('renderMarkdown: inline marks go, everything else stays', () => {
+  for (const [md, text] of [
+    ['see `x` and [docs](http://a.b)', 'see x and docs (http://a.b)'],
+    ['use `src/**/*.js` or `a/**/b`', 'use src/**/*.js or a/**/b'],
+    ['src/**/*.js and a/**/b', 'src/**/*.js and a/**/b'],
+    ['a < b && c > d, &lt;', 'a < b && c > d, &lt;'],
+    ['2*3*4 and 2 * 3 * 4', '2*3*4 and 2 * 3 * 4'],
+    ['**bold `a**b` 12** *it* ***both***', 'bold a**b 12 it both'],
+    ['``a`b`` and `open', 'a`b and `open'],
+    ['[w](http://a/b_(c)) x[1](2', 'w (http://a/b_(c)) x[1](2'],
+    ['# A `b` **c** 3', 'A b c 3'], ['- **x** < 1', '- x < 1'], ['> a `b` c', '▎ a b c'],
+  ]) assert.deepEqual(shown(md), [text], md);
+});
+
+test('renderMarkdown: a style around code comes back after it', () => {
+  const p = themeFor('dark');
+  const [line] = renderMarkdown('# A `b` c', p);
+  const style = line.slice(0, line.indexOf('A'));
+  assert.ok(style && line.includes(`${style} c`), JSON.stringify(line));
+});
