@@ -32,7 +32,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir, tmpdir } from 'node:os';
 import { dirname, relative, resolve as resolvePath, sep } from 'node:path';
 import { isReadOnlyBash, commandSegments } from './approval.js';
-import { programs, riskOf, unwrap } from './risk.js';
+import { isScratch, programs, riskOf, unwrap } from './risk.js';
 import { pathIsInsideDir, realPath } from './tools.js';
 
 // ---------------------------------------------------------------------------
@@ -957,7 +957,7 @@ export class Policy {
   riskIn(action, request) {
     if (action === 'bash') return riskOf(request.command, { cwd: this.cwd, folders: this.folders() });
     if (!request.target) return null;
-    if (request.target.split(sep).includes('.git')) return 'changes files inside .git';
+    if (request.target.split(sep).includes('.git') && !isScratch(request.target, this.cwd)) return 'changes files inside .git';
     return folderCoversPath([this.cwd, tmpdir(), ...this.folders()], request.target) ? null : 'outside the project';
   }
 

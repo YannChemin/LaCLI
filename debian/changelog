@@ -1,3 +1,12 @@
+lacli (0.3.1) unstable; urgency=medium
+
+  * auto mode no longer asks about git history in throwaway repositories in the
+    temporary folder. Pushes, linked worktrees and git reset --hard still ask.
+  * A cd inside (...) no longer counts for the commands after it.
+  * The report at the end of a run counts its reviews correctly.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 10:35:41 +0100
+
 lacli (0.3.0) unstable; urgency=medium
 
   * Unattended work: /goal <objective> [--check <command>], /todo and approved

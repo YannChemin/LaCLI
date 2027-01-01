@@ -96,7 +96,7 @@ export const Runs = (Base) => class extends Base {
     if (this.run) this.endRun('paused', 'another run was started');
     this.pausedRun = null;
     this.run = {
-      kind, file, request, check, waiting: false, idle: 0, rounds: 0, stalls: 0, worked: false,
+      kind, file, request, check, waiting: false, idle: 0, rounds: 0, reviews: 0, stalls: 0, worked: false,
       refused: [], started: Date.now(), unattended: false,
     };
     const unattended = await this.goUnattended();
@@ -249,7 +249,7 @@ export const Runs = (Base) => class extends Base {
   /** What the user wants to know coming back: how long, and what was refused. */
   reportRun(run, state) {
     const say = (role, s) => this.renderer.appendText(paint(role, `    ${s}`, this.palette));
-    say('dim', `${formatDuration(Date.now() - run.started)} · ${run.rounds} review${run.rounds === 1 ? '' : 's'}${run.checked && state === 'done' ? ` · \`${run.check}\` passes` : ''}`);
+    say('dim', `${formatDuration(Date.now() - run.started)} · ${run.reviews} review${run.reviews === 1 ? '' : 's'}${run.rounds ? `, sent back ${run.rounds} time${run.rounds === 1 ? '' : 's'}` : ''}${run.checked && state === 'done' ? ` · \`${run.check}\` passes` : ''}`);
     if (run.refused?.length) {
       say('warn', 'not done, because it needs your approval:');
       for (const r of run.refused.slice(0, 15)) say('fg', `  ${r}`);
@@ -397,6 +397,7 @@ export const Runs = (Base) => class extends Base {
         verdict = parseVerdict(text);
         if (verdict?.verdict === 'wait' && !jobs.length) verdict = null;
       }
+      if (verdict) run.reviews += 1;
       if (!verdict) {
         say('warn', 'the review gave no usable verdict');
         // An item list with every item checked off speaks for itself.

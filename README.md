@@ -95,7 +95,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.0_all.deb
+sudo dpkg -i dist/lacli_0.3.1_all.deb
 lacli
 ```
 
@@ -213,7 +213,8 @@ keeps working as `auto`).
 - files outside the project, the temporary folder and the open folders, through
   links and in shell commands too;
 - git: commits, pushes, tags, merges, rebases, and whatever may discard work that is
-  not committed (`reset`, `clean`, `checkout -- file`, `stash`), or `.git` itself;
+  not committed (`reset`, `clean`, `checkout -- file`, `stash`), or `.git` itself. In a
+  throwaway repository in the temporary folder only pushes ask;
 - deleting the whole project, or a path only the shell knows (`rm -rf "$DIR"`);
 - other machines and the network: `ssh`, `rsync` to a host, uploads, publishing a
   package, `gh`, cloud tools;

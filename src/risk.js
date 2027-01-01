@@ -10,8 +10,9 @@
 // can still do anything. It catches mistakes, not malice.
 // ---------------------------------------------------------------------------
 
+import { existsSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import { safeSegment } from './approval.js';
 import { pathIsInsideDir } from './tools.js';
@@ -33,6 +34,7 @@ export function readShell(text, { cwd = process.cwd(), vars = {} } = {}) {
   let word = null;
   let wantsFile = false;
   const heredocs = [];
+  const outer = []; // folders to return to after (...)
   let result = UNKNOWN; // what the last $(...) stands for
 
   const pushWord = () => {
@@ -154,7 +156,13 @@ export function readShell(text, { cwd = process.cwd(), vars = {} } = {}) {
       }
       continue;
     }
-    if (c === ';' || c === '|' || c === '&' || c === '(' || c === ')') { pushCommand(); continue; }
+    if (c === ';' || c === '|' || c === '&' || c === '(' || c === ')') {
+      pushCommand();
+      // A `cd` inside (...) ends with it.
+      if (c === '(') outer.push(state.cwd);
+      if (c === ')' && outer.length) state.cwd = outer.pop();
+      continue;
+    }
     if (/\s/.test(c)) { pushWord(); continue; }
     add(c);
   }
@@ -212,6 +220,30 @@ function gitRisk(args) {
   return null;
 }
 
+/** In a temporary folder, and not in a project that lives there itself. */
+export function isScratch(path, cwd) {
+  return [tmpdir(), '/tmp', '/var/tmp'].some((d) => pathIsInsideDir(d, path)) && !pathIsInsideDir(cwd, path);
+}
+
+/** Does this git command work on a throwaway repository? Then its history is
+ *  nobody's loss. Pushing is never covered: a clone has a real remote. */
+function scratchRepo(args, here, cwd, command) {
+  if (/worktree|GIT_[A-Z_]*(DIR|TREE|FILE)|--git-dir|--work-tree/.test(command)) return false;
+  let dir = here;
+  for (let i = 0; args[i]?.startsWith('-'); i += /^-[Cc]$/.test(args[i]) ? 2 : 1) {
+    if (args[i] === '-C') dir = dir && args[i + 1] && !args[i + 1].includes(UNKNOWN) ? resolve(dir, args[i + 1]) : null;
+  }
+  if (!dir || !isScratch(dir, cwd)) return false;
+  // After `cd new-folder; git commit` a failed cd leaves git in the project.
+  if (!existsSync(dir) && /\bcd\s[^&;|\n]*([;\n]|\|)/.test(command)) return false;
+  // A linked worktree in /tmp has a .git file, and the history of the project.
+  for (let d = dir; dirname(d) !== d; d = dirname(d)) {
+    const git = join(d, '.git');
+    if (existsSync(git)) return statSync(git).isDirectory();
+  }
+  return true;
+}
+
 /** Files a command changes, among its words. */
 function targets(name, args) {
   const plain = args.filter((a) => !a.startsWith('-'));
@@ -247,7 +279,7 @@ export function riskOf(command, { cwd = process.cwd(), folders = [], depth = 0 }
   try { list = readShell(command, { cwd }); } catch { return 'LaCLI cannot read this command'; }
   const roots = [cwd, tmpdir(), '/tmp', '/var/tmp', ...folders].map((d) => resolve(d));
   const inside = (p) => DEVICES.test(p) || roots.some((r) => pathIsInsideDir(r, p));
-  const inGit = (p) => p.split(sep).includes('.git');
+  const inGit = (p) => p.split(sep).includes('.git') && !isScratch(p, cwd);
 
   for (const [n, { words, writes, cwd: here }] of list.entries()) {
     const place = (path) => {
@@ -291,7 +323,10 @@ export function riskOf(command, { cwd = process.cwd(), folders = [], depth = 0 }
       if (p && !inside(p)) return `${name} outside the project (${t.replaceAll(UNKNOWN, '…')})`;
     }
     if (safeSegment(cmd)) continue;
-    if (name === 'git') { const why = gitRisk(args); if (why) return why; }
+    if (name === 'git') {
+      const why = gitRisk(args);
+      if (why && (/remote$|machine$/.test(why) || !scratchRepo(args, here, cwd, command))) return why;
+    }
     if (FLAGGED[name]) return FLAGGED[name];
     if (name === 'kill' && args.some((a) => /^-?\d{2,}$/.test(a))) return 'stops a program by number';
     if (/^(npm|pnpm|yarn|bun)$/.test(name)) {
