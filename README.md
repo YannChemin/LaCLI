@@ -74,7 +74,8 @@ That's the whole interface.
 - **Undo** — `/undo` puts back the files changed since your last message, also
   those that shell commands changed, and `/redo` brings the changes back. See
   [Undo](#undo).
-- **Project instructions** — `AGENTS.md` (or `CLAUDE.md`) is read at the start.
+- **Project instructions** — `AGENTS.md` (or `CLAUDE.md`) is read at the start,
+  and that of a subfolder when the agent first works there.
 - **Headless** — `lacli -p "…"` for scripts and cron.
 - **Providers** — Ollama, OpenAI, Anthropic, Mistral, or any OpenAI-compatible
   endpoint; switch at any time with `/provider`.
@@ -100,7 +101,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.7_all.deb
+sudo dpkg -i dist/lacli_0.3.8_all.deb
 lacli
 ```
 
@@ -510,7 +511,19 @@ and the status line shows the fill once it passes 25%.
 LaCLI reads `AGENTS.md` at the start of a conversation, or `CLAUDE.md` where there is
 none, in every folder from the top of the git repository down to the launch folder.
 `~/.config/lacli/AGENTS.md` holds for every project. `"instructions": false` turns
-this off.
+all of this off.
+
+Folders below the launch folder can have such a file too. LaCLI hands it to the agent
+together with the result of the first call that uses a file there or runs a command in
+that folder, and shows `instructions: <file>`. So you can start in a folder with many
+projects, and each one's notes come in when it is worked on. Searching does not count.
+
+- At most 20,000 characters of a file, or a tenth of the context window if that is less.
+- Notes that were cleared or compacted away are handed over again when next needed.
+- Not read: notes in `node_modules`, `vendor` and `site-packages`, outside the launch
+  folder, and those your [rules](#rules) deny or want to be asked about.
+- Notes are instructions written by whoever wrote that project. They cannot change what
+  needs your approval, but look at them before working in a project you do not trust.
 
 ## Providers & keys
 

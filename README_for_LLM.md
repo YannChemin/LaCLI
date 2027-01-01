@@ -47,7 +47,9 @@ src/snapshot.js       before/after of bash and mcp_call in a private git store p
                       and a failure turns it off but never stops the command
 src/check.js          errors in a file right after write or edit changed it. Parses only:
                       it runs without approval, so never add a check that executes code
-src/instructions.js   AGENTS.md / CLAUDE.md into the system prompt
+src/instructions.js   AGENTS.md / CLAUDE.md into the system prompt; folderNotes() adds those of
+                      subfolders to the tool result that first uses them. No state: what was
+                      given is found in the messages by its `[Instructions for work in` line
 src/terminal.js       Terminal (raw-mode tty wrapper, escape-sequence decoder,
                       alt screen) + LineEditor (buffer, cursor, history,
                       word-wise completion)
@@ -87,6 +89,7 @@ test/providers.test.js  caching, thinking, limits and refused fields per provide
 test/edit.test.js     replaceOnce (line endings, literal text) and the checks
 test/undo.test.js     snapshots, /undo and /redo on real folders
 test/explore.test.js  the helper: what it may do, endings, side by side, Esc
+test/notes.test.js   notes of subfolders
 test/fake.js          the scripted model server and an App without a screen
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen

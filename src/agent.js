@@ -9,6 +9,7 @@ import { formatDuration, lastLines } from './jobs.js';
 import { paint } from './theme.js';
 import { TODO_FORMAT, TASK_STATUS_DEF, mentionsTodo } from './todo.js';
 import { TOOL_DEFS, runTool } from './tools.js';
+import { folderNotes } from './instructions.js';
 import { EXPLORE_DEF, explore, sideBySide } from './explore.js';
 import { estimateTokens, contextLimitFromError, isContextOverflow, formatTokens } from './context.js';
 import { MAX_IDLE_REPLIES } from './runs.js';
@@ -597,7 +598,11 @@ export const Agent = (Base) => class extends Base {
         lines,
       );
       this.transcriptLog.push({ role: 'tool', text: `${summary}\n${shown}` });
-      this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output });
+      const notes = this.cfg.instructions === false ? { text: '', files: [] } : folderNotes(name, args, {
+        cwd: this.cwd, messages: this.messages, window: this.ctx.window, allowed: (file) => this.policy.opensFreely(file),
+      });
+      if (notes.files.length) this.renderer.appendText(paint('dim', `  instructions: ${notes.files.join(', ')}`, this.palette));
+      this.messages.push({ role: 'tool', tool_call_id: tc.id, content: output + notes.text });
       // Esc during a tool stops here; repairToolCalls answers the other calls.
       if (this.abort?.signal.aborted) {
         this.renderer.appendText(paint('dim', '— interrupted —', this.palette, { italic: true }));

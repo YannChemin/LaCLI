@@ -1,3 +1,11 @@
+lacli (0.3.8) unstable; urgency=medium
+
+  * The AGENTS.md or CLAUDE.md of a folder below the launch folder is given to
+    the agent when it first uses a file or runs a command there, and again
+    after it was cleared or compacted away.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 11:48:56 +0100
+
 lacli (0.3.7) unstable; urgency=medium
 
   * An "ask" rule in the config is always asked: for reading, in open folders

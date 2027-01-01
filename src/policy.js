@@ -784,6 +784,13 @@ export class Policy {
     return probe.effect === 'deny';
   }
 
+  /** Whether LaCLI may read a file by itself: not when a rule of the user
+   *  denies it or wants to be asked. */
+  opensFreely(path) {
+    const { effect, rules } = this.evaluate('read', requestFor('read', { path }, this.cwd).resources);
+    return effect !== 'deny' && !rules.some((r) => r?.effect === 'ask' && this.rules.includes(r));
+  }
+
   /** Tools the model may be offered at all. */
   visibleTools(defs) {
     return defs.filter((d) => !this.isDenied(d.name));
