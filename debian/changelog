@@ -1,3 +1,18 @@
+lacli (0.3.2) unstable; urgency=medium
+
+  * Prompt caching with every provider that has it: marks for Claude (also
+    through OpenRouter), a cache key for OpenAI and Mistral, and a stable start
+    of the prompt for servers that cache by themselves. /context shows the share.
+  * Adaptive thinking on Claude models that have it. Reasoning goes back to the
+    model that wrote it, as Claude, DeepSeek and Kimi expect.
+  * /effort and "maxOutputTokens"; replies may be as long as the model allows.
+  * Limits and model lists come from the provider; current Claude models.
+  * Fields a server does not take are left out instead of failing the request.
+  * Requests that the provider declines are reported as such. Replies sent in
+    parts (Mistral) are read, and output tokens of Claude are counted.
+
+ -- Yann Chemin <yann.chemin@example.com>  Fri, 01 Jan 2027 10:52:53 +0100
+
 lacli (0.3.1) unstable; urgency=medium
 
   * auto mode no longer asks about git history in throwaway repositories in the

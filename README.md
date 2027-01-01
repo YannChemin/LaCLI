@@ -95,7 +95,7 @@ No `npm install` needed — there are no dependencies.
 
 ```sh
 ./scripts/build-deb.sh          # builds dist/lacli_<version>_all.deb
-sudo dpkg -i dist/lacli_0.3.1_all.deb
+sudo dpkg -i dist/lacli_0.3.2_all.deb
 lacli
 ```
 
@@ -138,6 +138,7 @@ startup.
 |---|---|
 | `/help` | show help |
 | `/model [id]` | list all models (all providers, local servers auto-detected) or switch  [/model <id>] |
+| `/effort [low\|medium\|high\|xhigh\|max\|default]` | how much the model thinks |
 | `/provider <name>` | switch provider (ollama, openai, anthropic, mistral, custom) |
 | `/clear` | clear the transcript |
 | `/zen` | toggle zen mode (hide the status line) |
@@ -540,6 +541,32 @@ package):
 
 Custom providers appear in `/provider` and `/model` like built-ins.
 
+### Caching, thinking and reply length
+
+LaCLI uses what each model and server offers, without settings:
+
+| | Claude | OpenAI, Mistral | vLLM, Ollama, DeepSeek and other compatible servers |
+|---|---|---|---|
+| Prompt cache | marks on the tools, the system prompt and the last two turns | the server's own, with a key per session | the server's own, if it has one |
+| Thinking | adaptive, where the model has it | the model's default | the model's default |
+| Earlier reasoning | sent back unchanged while the history before it is unchanged | — | sent back with its tool calls, if the server showed it |
+| Reply length | the model's maximum | the server's default | the server's default |
+
+With a cache, a step of a long session costs little more than what is new in it. The
+start of the prompt therefore stays the same from step to step; changing the mode or the
+model, starting a run, or making room makes the server read the conversation once more.
+`/context` shows how much came from the cache.
+
+Limits and model lists are read from the provider when a key is set. Claude Code logins
+do not work here: Claude needs an API key, which is billed by use.
+
+`/effort high` or `"effort"` sets how much the model thinks, and `"maxOutputTokens"` how
+long a reply may be. If a server does not take one of these fields, LaCLI says so once
+and goes on without it.
+
+A gateway that passes Claude's cache marks on, other than OpenRouter, gets them with
+`"cacheControl": true` in its provider entry.
+
 ### Settings
 
 Everything in `~/.config/lacli/config.json` is optional:
@@ -558,6 +585,8 @@ Everything in `~/.config/lacli/config.json` is optional:
 | `autoCompact` | `true` | make room in the context by itself |
 | `compactAt` | as late as is safe | share of the window to use before making room |
 | `contextWindow` | from the server or the model | window size in tokens; also `$LACLI_CONTEXT_WINDOW` |
+| `effort` | the model's default | `low`, `medium`, `high`, `xhigh` or `max`; saved by `/effort` |
+| `maxOutputTokens` | see above | longest reply, in tokens |
 | `maxSteps` | `50` | model requests per message before LaCLI pauses and says so (no limit in a run) |
 | `check` | — | command that must succeed before a run counts as done |
 | `review` | `true` | review the evidence before a run ends |

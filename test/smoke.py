@@ -57,6 +57,9 @@ def transcript_saved(path):
 # temp dir so a smoke run never touches the developer's real ~/.local/share.
 SAVED_TRANSCRIPT = os.path.join(XDG_ROOT, "vim-transcript.txt")
 
+# Nothing ever listens on port 1. The default, 8080, may be a real model server.
+os.environ["LACLI_API_BASE"] = "http://127.0.0.1:1/v1"
+
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"] = "xterm-256color"

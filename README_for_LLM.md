@@ -73,6 +73,7 @@ test/core.test.js     unit tests (node:test, zero deps) — run with `npm test`
 test/jobs.test.js     jobs, wake-ups and turn endings, against a scripted fake
                       model server
 test/goal.test.js     risk, goals, questions, plans, context, undo, headless
+test/providers.test.js  caching, thinking, limits and refused fields per provider
 test/fake.js          the scripted model server and an App without a screen
 test/smoke.py         end-to-end pty test: spawns the TUI in a real pseudo
                       terminal, types, checks the captured screen
@@ -232,6 +233,19 @@ feeds `t._dispatch` directly — no pty needed).
   `LLMError` after `cfg.stallMs` of silence; `turn()` follows up truncated or
   empty replies at most `MAX_NUDGES` times in a row. `retryPause()` waits and retries
   failed requests: 4 times, in a run 12 times, with doubling pauses and `Retry-After`.
+- Requests (`src/llm.js`): `open()` sends a body made by `build(skip, used)`. Fields that
+  only improve a request are named in `OPTIONAL`; when a 400 or 422 names one, it is
+  dropped for that endpoint and model and the request is sent again (`refused` event).
+  Add new optional fields there, with the wording of real servers.
+  - `message.native` is what one model wants back with its own reply: for Claude the
+    content blocks as received plus `key`, a fingerprint of model, system prompt, tools
+    and all earlier messages; for others the reasoning field. `claudeRequest` replays the
+    blocks only if the fingerprint still matches, because newer models answer 400 to
+    thinking whose history was edited. `native` never leaves LaCLI as such.
+  - Cache: the start of the prompt must be identical from request to request. Do not put
+    anything that changes per step into the system prompt or the tools; `requestFrame()`
+    may change only with the mode, a run, or `todoSeen`.
+  - `test/providers.test.js` has a strict fake Claude that signs and checks histories.
 - Context window (`src/context.js`, `src/compaction.js`): before a request `makeRoom()`
   checks `contextUsed()` against `compactCeiling()`. First `pruneToolOutput` empties old
   tool results, then `compact()` has the model write a handover (structure in

@@ -53,7 +53,8 @@ const refused = new Map();
  *  costs one extra request and not the session. */
 const OPTIONAL = {
   history: /thinking.{0,80}(block|signature)|signature.{0,80}thinking|bound to a different|reasoning_(content|details)/is,
-  effort: /reasoning_?effort|output_config|\beffort\b/i,
+  // Ollama: 'think value "low" is not supported', '… does not support thinking'.
+  effort: /reasoning[_ ]?effort|output_config|\beffort\b|think value|support thinking/i,
   thinking: /\bthinking\b/i,
   cache: /cache_control|prompt_cache_key/i,
   usage: /stream_options|include_usage/i,
